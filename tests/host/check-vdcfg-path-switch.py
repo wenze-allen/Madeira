@@ -49,6 +49,11 @@ check('if (!monitor->source && ios_vdcfg_lists_sourceless( ios_vdcfg_path_enable
 check('if (ret != STATUS_SUCCESS && ios_vdcfg_path_enabled())' in src
       and 'if (!memcmp( &adapter_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) ))' in src,
       'adapter name: only on, only for the virtual LUID')
+# Several switch arms end with identical cleanup. Test scope as well as presence.
+for case, field in [('SOURCE_NAME', 'source_name'), ('ADAPTER_NAME', 'adapter_name')]:
+    arm = src.split('case DISPLAYCONFIG_DEVICE_INFO_GET_' + case + ':', 1)[1].split('case DISPLAYCONFIG_', 1)[0]
+    check('ios_vdcfg_path_enabled()' in arm and f'&{field}->header.adapterId, &virtual_luid' in arm,
+          f'{field} fallback is in its own switch arm')
 check(src.count('ios_vdcfg_path_enabled()') == 5,
       'the switch has five gates: the path, three device-info names and the preferred mode / colour answers')
 vdi = body('static NTSTATUS ios_vdcfg_virtual_device_info( DISPLAYCONFIG_DEVICE_INFO_HEADER *packet )')

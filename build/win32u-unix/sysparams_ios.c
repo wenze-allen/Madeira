@@ -8753,6 +8753,21 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
             ret = STATUS_SUCCESS;
             break;
         }
+#ifdef WINE_IOS
+        /* iOS-Madeira: MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path (QueryDisplayConfig); this
+         * names its source. Off (default), or any other id or adapter: the answer above, as before. */
+        if (ret != STATUS_SUCCESS && ios_vdcfg_path_enabled() && !source_name->header.id)
+        {
+            LUID virtual_luid;
+
+            ios_virtual_luid_locked( &virtual_luid );
+            if (!memcmp( &source_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) ))
+            {
+                asciiz_to_unicode( source_name->viewGdiDeviceName, "\\\\.\\DISPLAY1" );
+                ret = STATUS_SUCCESS;
+            }
+        }
+#endif
 
         unlock_display_devices();
         return ret;
@@ -8819,21 +8834,6 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
             ret = STATUS_SUCCESS;
             break;
         }
-#ifdef WINE_IOS
-        /* iOS-Madeira: MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path (QueryDisplayConfig); this
-         * names its source. Off (default), or any other id or adapter: the answer above, as before. */
-        if (ret != STATUS_SUCCESS && ios_vdcfg_path_enabled() && !source_name->header.id)
-        {
-            LUID virtual_luid;
-
-            ios_virtual_luid_locked( &virtual_luid );
-            if (!memcmp( &source_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) ))
-            {
-                asciiz_to_unicode( source_name->viewGdiDeviceName, "\\\\.\\DISPLAY1" );
-                ret = STATUS_SUCCESS;
-            }
-        }
-#endif
 
         unlock_display_devices();
         return ret;
@@ -8948,6 +8948,29 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
             ret = STATUS_SUCCESS;
             break;
         }
+#ifdef WINE_IOS
+        /* iOS-Madeira: MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path (QueryDisplayConfig), whose adapter is
+         * the virtual one: it gets the registry GPU's interface name. Off (default), or another adapter: the answer above. */
+        if (ret != STATUS_SUCCESS && ios_vdcfg_path_enabled())
+        {
+            LUID virtual_luid;
+
+            ios_virtual_luid_locked( &virtual_luid );
+            if (!memcmp( &adapter_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) ))
+            {
+                struct madeira_kmt_identity kmt_id;
+
+                madeira_kmt_identity( &kmt_id );
+                snprintf( buffer, ARRAY_SIZE(buffer), "\\\\?\\%s\\%s", kmt_id.path, guid_devinterface_display_adapterA );
+                for (i = 4; buffer[i]; ++i)
+                {
+                    if (buffer[i] == '\\') buffer[i] = '#';
+                }
+                asciiz_to_unicode( adapter_name->adapterDevicePath, buffer );
+                ret = STATUS_SUCCESS;
+            }
+        }
+#endif
 
         unlock_display_devices();
         return ret;
@@ -8993,29 +9016,6 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
             ret = STATUS_SUCCESS;
             break;
         }
-#ifdef WINE_IOS
-        /* iOS-Madeira: MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path (QueryDisplayConfig), whose adapter is
-         * the virtual one: it gets the registry GPU's interface name. Off (default), or another adapter: the answer above. */
-        if (ret != STATUS_SUCCESS && ios_vdcfg_path_enabled())
-        {
-            LUID virtual_luid;
-
-            ios_virtual_luid_locked( &virtual_luid );
-            if (!memcmp( &adapter_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) ))
-            {
-                struct madeira_kmt_identity kmt_id;
-
-                madeira_kmt_identity( &kmt_id );
-                snprintf( buffer, ARRAY_SIZE(buffer), "\\\\?\\%s\\%s", kmt_id.path, guid_devinterface_display_adapterA );
-                for (i = 4; buffer[i]; ++i)
-                {
-                    if (buffer[i] == '\\') buffer[i] = '#';
-                }
-                asciiz_to_unicode( adapter_name->adapterDevicePath, buffer );
-                ret = STATUS_SUCCESS;
-            }
-        }
-#endif
 
         unlock_display_devices();
         return ret;

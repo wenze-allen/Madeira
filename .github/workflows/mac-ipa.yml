@@ -214,6 +214,18 @@ jobs:
           set -o pipefail
           python3 tests/host/check-jit-alias-write-fault.py 2>&1 | tee toolchains/mac-build/logs/check-jit-alias.log
 
+      - name: Keep compiler diagnostics on failure
+        if: failure()
+        run: |
+          for part in ntdll-unix win32u-unix wineserver; do
+            for log in "build/$part/obj/"*.err; do
+              if [ -s "$log" ]; then
+                mkdir -p "toolchains/mac-build/logs/$part"
+                cp "$log" "toolchains/mac-build/logs/$part/"
+              fi
+            done
+          done
+
       - name: The build logs
         if: always()
         uses: actions/upload-artifact@v4
