@@ -97,7 +97,7 @@ moved = touch_methods['touchesMoved']
 check(
     'if InputSettings.shared.relative {' in moved
     and 'winios_pointer(ix, iy, F_MOVE, 0)' in moved
-    and 'postSurfaceTouchMove(x, y)' in moved,
+    and 'winios_post_touch_move(x, y)' in moved,
     'ContentView.touchesMoved emits relative F_MOVE without F_ABS when relative mode is enabled in direct launch',
 )
 

@@ -196,6 +196,24 @@ let loadedZones = ControlPresetStore.zones(of: reread.preset(zid)!)
 require(loadedZones.count == 1 && loadedZones[0].kind == .swipe, "a layout's zones survive saving and loading")
 require(loadedZones[0].id != zone.id, "loaded zones get fresh ids")
 require(loadedZones[0].x + loadedZones[0].w <= 1, "a loaded zone stays on screen")
+// --- Enabling touch controls on an empty overlay populates the built-in Xbox layout.
+require(ControlPresetStore.shouldPopulateXboxOnEnable(controls: [], zones: [], layoutID: nil),
+        "empty touch overlay with no layout populates Xbox preset")
+require(ControlPresetStore.shouldPopulateXboxOnEnable(controls: [], zones: [], layoutID: ControlPresetLayout.xboxID),
+        "empty touch overlay remembering builtin.xbox repopulates Xbox preset")
+require(!ControlPresetStore.shouldPopulateXboxOnEnable(controls: [], zones: [], layoutID: "user-1"),
+        "explicit empty custom layout is preserved")
+require(!ControlPresetStore.shouldPopulateXboxOnEnable(controls: [custom], zones: [], layoutID: nil),
+        "existing controls are never overwritten")
+require(!ControlPresetStore.shouldPopulateXboxOnEnable(controls: [], zones: [zone], layoutID: nil),
+        "gesture-zone-only overlay is never overwritten")
+let populated = ControlPresetStore.layout(of: ControlPresetStore.builtIns[0], screen: tablet)
+let padIDs = Set(populated.filter { $0.action.padName.map(TouchPadAction.supported) ?? false }.map(\.id))
+var touchPad = TouchGamepadState()
+touchPad.configure(padIDs, acceptingInput: true)
+require(padIDs.count == expected.count && touchPad.connected,
+        "populated Xbox layout registers all 18 controls and connects touch XInput")
+
 let old = try! JSONDecoder().decode(ControlPreset.self, from: Data(#"{"id":"a","name":"Old","controls":[]}"#.utf8))
 require(old.zones == nil && ControlPresetStore.zones(of: old).isEmpty, "layouts saved before zones still load")
 

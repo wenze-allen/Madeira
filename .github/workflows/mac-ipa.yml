@@ -198,6 +198,22 @@ jobs:
             dist/*.txt
           if-no-files-found: error
 
+      # The Linux host suite cannot exercise Apple codecs or ARM64 instructions.
+      # Save independent results beside the build log, after the IPA is uploaded.
+      - name: Test H.264 and AAC on macOS
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          python3 tests/host/check-h264-aac-transform.py 2>&1 | tee toolchains/mac-build/logs/check-h264-aac.log
+
+      - name: Test ARM64 alias writes
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          python3 tests/host/check-jit-alias-write-fault.py 2>&1 | tee toolchains/mac-build/logs/check-jit-alias.log
+
       - name: The build logs
         if: always()
         uses: actions/upload-artifact@v4

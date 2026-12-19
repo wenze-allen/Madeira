@@ -84,9 +84,11 @@ check("OpenAdapterFromDeviceName opens the registry GPU's interface only with th
       "if (!found && madeira_kmt_adapter_enabled())" in dn and "!strcmp( name + 4, kmt_id.path )" in dn)
 gdi = sp[sp.index("static NTSTATUS d3dkmt_open_adapter_from_gdi_display_name("):]
 gdi = gdi[:gdi.index("\n}\n")]
+luid_helper = func(sp, "static void ios_virtual_luid_locked( LUID *out )")
 check("OpenAdapterFromGdiDisplayName's virtual adapter takes the LUID only with the switch",
-      "if (madeira_kmt_adapter_enabled() && madeira_kmt_adapter_luid( &virtual_luid ))" in gdi
-      and "else if (!list_empty( &gpus ) && first)" in gdi)
+      "ios_virtual_luid_locked( &luid_desc.AdapterLuid );" in gdi
+      and "if (madeira_kmt_adapter_enabled() && madeira_kmt_adapter_luid( &ios_virtual_adapter_luid ))" in luid_helper
+      and "else if (!list_empty( &gpus ) && first)" in luid_helper)
 reg = func(sp, "static void ios_register_virtual_gpu(void)")
 check("registry GPU: switch LUID, else a fresh one; switch size, else 4096 MB",
       "kmt = madeira_kmt_adapter_enabled() && madeira_kmt_adapter_luid( &gpu.luid );" in reg

@@ -1,3 +1,5 @@
+/* Part of virtual_ios.c, #included from it at this place: one translation unit, never compiled
+ * on its own. Protection changes, guest image checks, commits. Same copyright and licence as virtual_ios.c. */
 /* The library polls this latch, including while log display is paused. */
 static int ios_pool_exhaustion;
 int madeira_take_pool_exhaustion(void)
@@ -5,8 +7,6 @@ int madeira_take_pool_exhaustion(void)
     return __atomic_exchange_n(&ios_pool_exhaustion, 0, __ATOMIC_ACQ_REL);
 }
 
-/* Part of virtual_ios.c, #included from it at this place: one translation unit, never compiled
- * on its own. Protection changes, guest image checks, commits. Same copyright and licence as virtual_ios.c. */
 /***********************************************************************
  *           mprotect_exec
  *

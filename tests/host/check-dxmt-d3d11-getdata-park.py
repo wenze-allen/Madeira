@@ -194,7 +194,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-d3d11-park-') as tmp:
     fn_park_enabled = extract_brace_block(imm_cpp, 'static bool\nd3d11GetDataParkEnabled()')
     # Exercise the legacy eager-flush behavior in this park-only harness.
     # check-dxmt-occlusion-no-flush.py tests both states of the independent switch.
-    fn_park_enabled += "\\nstatic bool d3d11OcclusionNoFlushEnabled() { return false; }\\n"
+    fn_park_enabled += "\nstatic bool d3d11OcclusionNoFlushEnabled() { return false; }\n"
     fn_steady_now = extract_brace_block(imm_cpp, 'static uint64_t\nd3d11SteadyNowNs()')
     fn_end = extract_brace_block(imm_cpp, '  void\n  STDMETHODCALLTYPE\n  End(ID3D11Asynchronous *pAsync) override')
     fn_getdata = extract_brace_block(imm_cpp, '  HRESULT\n  STDMETHODCALLTYPE\n  GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override')
@@ -234,6 +234,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-d3d11-park-') as tmp:
     harness = r'''
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -316,11 +317,11 @@ struct VisibilityResultQuery {
 
 template <typename T>
 struct Rc {
-  T *ptr = nullptr;
+  std::shared_ptr<T> ptr;
   Rc() = default;
   Rc(T *p) : ptr(p) {}
-  T *operator->() const { return ptr; }
-  T *get() const { return ptr; }
+  T *operator->() const { return ptr.get(); }
+  T *get() const { return ptr.get(); }
 };
 } // namespace dxmt
 

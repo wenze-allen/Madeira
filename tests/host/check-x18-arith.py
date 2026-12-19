@@ -41,26 +41,30 @@ def function(source, signature):
     return source[start:source.index('\n}', start) + 2] + '\n'
 
 
-defines = native[native.index('#define X18_ROLE_NONE 0'):native.index('static int ios_insn_x18_role(uint32_t insn)')]
+defines = native[native.index('#define X18_ROLE_NONE 0'):native.index('static int ios_insn_x18_role(uint32_t insn, int stores)')]
 code = '#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n' + defines
-code += function(native, 'static int ios_insn_x18_role(uint32_t insn)')
+code += function(native, 'static int ios_insn_x18_role(uint32_t insn, int stores)')
 code += function(native, 'static int ios_x18_arith_dest(uint32_t insn, int role)')
 code += function(native, 'static uint32_t ios_insn_replace_x18(uint32_t insn, int role, int scratch)')
 code += r'''
 #define FAIL(...) do { fprintf(stderr, __VA_ARGS__); exit(1); } while (0)
-static int dest( uint32_t insn ) { return ios_x18_arith_dest( insn, ios_insn_x18_role( insn ) ); }
+static int dest( uint32_t insn ) { return ios_x18_arith_dest( insn, ios_insn_x18_role( insn, 0 ) ); }
 static void expect( uint32_t insn, int rd, uint32_t rewritten, const char *what )
 {
     int got = dest( insn );
     if (got != rd) FAIL("%s (0x%08x): dest %d, want %d\n", what, insn, got, rd);
     if (rd >= 0)
     {
-        uint32_t r = ios_insn_replace_x18( insn, ios_insn_x18_role( insn ), rd );
+        uint32_t r = ios_insn_replace_x18( insn, ios_insn_x18_role( insn, 0 ), rd );
         if (r != rewritten) FAIL("%s: rewritten 0x%08x, want 0x%08x\n", what, r, rewritten);
     }
 }
 int main( void )
 {
+    /* Generated opengl32 calls put the current TEB in a stack slot. */
+    if (ios_insn_x18_role( 0xf90003f2, 1 ) != X18_ROLE_RT ||
+        ios_insn_x18_role( 0xf90003f2, 0 ) != X18_ROLE_NONE ||
+        ios_insn_x18_role( 0xf94003f2, 1 ) != X18_ROLE_NONE) return 1;
     /* get_info(): add x8, x18, #3, lsl #12 -> add x8, x8, #3, lsl #12 */
     expect( 0x91400E48, 8, 0x91400D08, "add x8, x18, #0x3000" );
     expect( 0x9100C240, 0, 0x9100C000, "add x0, x18, #0x30" );

@@ -79,12 +79,12 @@ check("start_main_thread: init_cpu_info -> ios_hw_registry_publish -> unix_init_
       0 <= i_cpu < i_pub < i_env)
 check("the call is iOS-only and declared next to it",
       re.search(r"#ifdef WINE_IOS\n(?:\s*/\*.*?\*/\n)?\s*\{\n\s*extern void ios_hw_registry_publish\(void\);\n"
-                r"\s*WINE_IOS_LOG\(\"ios_hw_registry_publish...\"\);\n\s*ios_hw_registry_publish\(\);\n\s*\}\n#endif",
+                r"\s*WINE_IOS_LOG\(\"ios_hw_registry_publish...\"\);\n\s*ios_hw_registry_publish\(\);\n\s*extern void ios_vcrt_arm64_key_publish\(void\);\n\s*ios_vcrt_arm64_key_publish\(\);\n\s*\}\n#endif",
                 smt, re.S) is not None)
 check("only start_main_thread (the session's first process) publishes",
       loader.count("ios_hw_registry_publish();") == 1 and server.count("ios_hw_registry_publish();") == 0)
 init_proc = server.index("size_t server_init_process(void)")
-wine_ios_blocks = server[:init_proc]
+wine_ios_blocks = server[:server.index("#ifdef WINE_IOS", server.index("void ios_hw_registry_publish(void)"), init_proc)]
 check("and inside the WINE_IOS block that ends before server_init_process",
       wine_ios_blocks.rindex("#ifdef WINE_IOS") < server.index("void ios_hw_registry_publish(void)")
       < wine_ios_blocks.rindex("#endif"))

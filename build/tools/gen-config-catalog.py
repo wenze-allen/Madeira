@@ -43,6 +43,14 @@ INT_READERS = {"madeira_cfg_int", "mad_cfg_int_pe"}
 # Titles, kinds and fixed choices for options with a dedicated Settings row.
 # "choices" are (value, label); the empty value means "remove the key".
 OVERLAY = {
+    "env.MADEIRA_NO_GL": {"category": "Graphics", "title": "Disable the OpenGL driver", "kind": "text",
+                "note": "Leave this unset for OpenGL ES. Set it to 1 to use the legacy OpenGL stubs. Remove the line to enable the driver again."},
+    "env.MADEIRA_GL_BACKEND": {"category": "Graphics", "title": "OpenGL backend", "kind": "text",
+                "note": "This build uses OpenGL ES. The optional Zink backend needs separate Mesa and Vulkan libraries, which are not bundled."},
+    "env.MADEIRA_GL_FPS_CAP": {"category": "Graphics", "title": "Apply the FPS limit to OpenGL", "kind": "bool",
+                "default": "1", "note": "Use the session frame rate limit for OpenGL games. Set to 0 for uncapped presentation."},
+    "env.MADEIRA_GL_PERF": {"category": "Graphics", "title": "OpenGL performance log", "kind": "bool",
+                "default": "1", "note": "Log presentation rate and stalls for the OpenGL driver."},
     "env.MADEIRA_VDCFG_PATH": {"category": "Windows, display & input", "title": "QueryDisplayConfig lists the monitor's path",
                 "kind": "bool", "default": "0",
                 "note": "Default off: success with no path, as before. 1: QueryDisplayConfig returns the virtual monitor's one path "
@@ -50,7 +58,8 @@ OVERLAY = {
                         "adapter and answers its preferred mode and colour info, for a game that builds its fullscreen window from "
                         "the paths (Unity, e.g. REPLACED: white screen)."},
     "env.MADEIRA_VCRT_ARM64_KEY": {"category": "Wine core (ntdll)", "title": "ARM64 Visual C++ runtime marker", "kind": "text", "default": "",
-                "note": "Default empty: nothing written. 1 (or a version such as 14.50.35717): the session has the ARM64 Visual "
+                "note": "Default empty: nothing written, except for an Unreal Engine game, which gets 1 automatically "
+                        "(env.MADEIRA_VCRT_ARM64_AUTO). 0 turns it off for a game. 1 (or a version such as 14.50.35717): the session has the ARM64 Visual "
                         "C++ 2015-2022 redistributable's Installed marker (volatile keys; one the prefix has is left alone), for "
                         "an Unreal bootstrap program that sees an ARM64 machine and stops asking for that redistributable "
                         "(exit 0x2329). Read at session start."},

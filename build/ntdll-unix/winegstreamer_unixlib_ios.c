@@ -66,10 +66,9 @@
  * wg_transform_create also REFUSES anything that is not a WMA family
  * stream, Windows Media video (WMV1/WMV2/WMV3/WMVA/WVC1), MPEG-1/2 video,
  * MPEG audio (layers I-III) or raw audio (the resampler, on libswresample).
- * winegstreamer's other transforms (aac, h264, the colour converter) are real
- * GStreamer pipelines with no replacement here, and a transform that accepts
- * an H.264 stream and then emits nothing is worse for the caller than one
- * that never opened.  MADEIRA_WG_WMV_TRANSFORM=0 refuses the video one too
+ * H.264 and AAC transforms use the platform decoders independently of
+ * the demuxer. Raw video uses the colour converter. The existing switches
+ * still apply. MADEIRA_WG_WMV_TRANSFORM=0 refuses the video decoder
  * (WMV and MPEG video), MADEIRA_WG_MPEG_TRANSFORM=0 MPEG audio,
  * MADEIRA_WG_RESAMPLER=0 the resampler.
  *
@@ -5408,7 +5407,7 @@ struct wg_transform_ops
     NTSTATUS (*flush)( wg_transform_t handle );
 };
 
-#include "wg_transform_apple_ios.c"
+#include "wg_transform_apple_ios.c" // NOLINT(bugprone-suspicious-include): private transform implementations share the media types above
 
 static BOOL h264_claims( const struct wg_transform_create_params *params )
 {
