@@ -468,8 +468,22 @@ unsigned long long ios_get_real_usd(void)
  * boot one-shot VAs alone overflowed 64 slots, and the two-cube DXMT
  * fault storm's VA (child winemetal IAT → child EC ntdll map VA,
  * 315K faults) arrived late and was silently dropped — never tracked,
- * never healed. */
-#define IOS_STALE_VA_MAX 256
+ * never healed.
+ * 256 flat → 4096 hashed (2026-11-06): one Mach handler serves every
+ * pseudo-process, and a queued VA keeps its slot for good (so it is never
+ * healed twice). After Steam's dockhost had queued 155 VAs and filled the
+ * rest with cold ones, Slay the Spire 2's main thread called into its
+ * ucrtbase copy through dozens of stale PE VAs in turn. Each new VA evicted
+ * the coldest entry, which was always the previous newcomer at 1 hit, so
+ * none of them ever reached the threshold: 3.3 million exec faults in 35 s
+ * (one VA alone ~480K), nothing healed, the game crawled at ~1/20 speed
+ * and never showed a window. Now each VA hashes to its own short probe
+ * window in a 4096-slot table, so a newcomer only competes with the few
+ * VAs that share its window, and the cold entries it pushes out are old
+ * ones, not the VA that faulted a moment ago. */
+#define IOS_STALE_VA_MAX 4096                 /* table slots, power of two */
+#define IOS_STALE_VA_PROBE 16                 /* slots searched per VA */
+#define IOS_STALE_VA_QUEUE 256                /* heal requests in flight */
 /* Only heal a VA once it has exec-faulted this many times. Boot-time
  * one-shot redirects (thread entry points, DLL entry calls) fault a
  * handful of times and must NOT be healed — pool slots legitimately hold
@@ -480,7 +494,9 @@ unsigned long long ios_get_real_usd(void)
 #define IOS_STALE_VA_HEAL_THRESHOLD 256
 static uint64_t ios_stale_va_seen[IOS_STALE_VA_MAX];
 static uint32_t ios_stale_va_hits[IOS_STALE_VA_MAX];
-static volatile int ios_stale_va_seen_count = 0;
+static uint32_t ios_stale_va_clock[IOS_STALE_VA_MAX];
+static uint32_t ios_stale_va_now;
+static int ios_stale_va_seen_count;
 /* Single-producer (exc handler) / single-consumer (scanner) ring. `volatile`
  * orders nothing on ARM64, and the slot itself was a plain store, so the
  * scanner could see the new tail before the VA it publishes and heal a stale
@@ -488,59 +504,66 @@ static volatile int ios_stale_va_seen_count = 0;
  * was then lost for good. The producer publishes the slot with a release
  * store of the tail and the consumer frees it with a release store of the
  * head; each reads the other's index with acquire. */
-static uint64_t ios_stale_va_queue[IOS_STALE_VA_MAX];
+static uint64_t ios_stale_va_queue[IOS_STALE_VA_QUEUE];
 static int ios_stale_va_head = 0;   /* written by scanner */
 static int ios_stale_va_tail = 0;   /* written by exc handler */
 static unsigned ios_stale_va_ring_full;   /* exc handler only */
 
+static inline unsigned ios_stale_va_slot( uint64_t va )
+{
+    return (unsigned)(((va >> 2) * 0x9E3779B97F4A7C15ull) >> 52) & (IOS_STALE_VA_MAX - 1);
+}
+
+/* Only the single mach-handler thread calls this, so the read-modify-writes
+ * are safe; the scanner thread reads only the queue. */
 static void ios_stale_va_enqueue( uint64_t va )
 {
-    int i, n = ios_stale_va_seen_count;
-    for (i = 0; i < n; i++)
+    unsigned start = ios_stale_va_slot( va ), i, victim = IOS_STALE_VA_MAX;
+    uint32_t now = ++ios_stale_va_now, victim_age = 0;
+    if (!va) return;
+    for (i = 0; i < IOS_STALE_VA_PROBE; i++)
     {
-        if (ios_stale_va_seen[i] == va)
+        unsigned s = (start + i) & (IOS_STALE_VA_MAX - 1);
+        if (ios_stale_va_seen[s] == va)
         {
-            if (++ios_stale_va_hits[i] == IOS_STALE_VA_HEAL_THRESHOLD)
+            ios_stale_va_clock[s] = now;
+            if (ios_stale_va_hits[s] >= IOS_STALE_VA_HEAL_THRESHOLD) return;   /* already queued */
+            if (++ios_stale_va_hits[s] == IOS_STALE_VA_HEAL_THRESHOLD)
             {
                 int tail = ios_stale_va_tail;
-                /* A VA is queued once and a hot entry is never evicted, so at most
-                 * IOS_STALE_VA_MAX are ever queued and the ring cannot fill; refuse
-                 * rather than overwrite an unread slot if that ever stops being true,
-                 * and ask again at this VA's next fault. */
-                if (tail - __atomic_load_n( &ios_stale_va_head, __ATOMIC_ACQUIRE ) >= IOS_STALE_VA_MAX)
+                if (tail - __atomic_load_n( &ios_stale_va_head, __ATOMIC_ACQUIRE ) >= IOS_STALE_VA_QUEUE)
                 {
-                    ios_stale_va_hits[i]--;
-                    if (ios_stale_va_ring_full++ < 8)
-                        fprintf( stderr, "[stale-heal] queue full: 0x%llx not queued yet (%u refused)\n",
-                                 (unsigned long long)va, ios_stale_va_ring_full );
+                    /* Queue full: try again on a later fault, don't lose it. */
+                    ios_stale_va_ring_full++;
+                    ios_stale_va_hits[s] = IOS_STALE_VA_HEAL_THRESHOLD - 1;
                     return;
                 }
-                ios_stale_va_queue[tail % IOS_STALE_VA_MAX] = va;
+                ios_stale_va_queue[tail % IOS_STALE_VA_QUEUE] = va;
                 __atomic_store_n( &ios_stale_va_tail, tail + 1, __ATOMIC_RELEASE );
                 fprintf( stderr, "[stale-heal] 0x%llx crossed %d faults — queued for heal\n",
                          (unsigned long long)va, IOS_STALE_VA_HEAL_THRESHOLD );
             }
             return;
         }
+        if (!ios_stale_va_seen[s])
+        {
+            if (victim == IOS_STALE_VA_MAX || victim_age != 0xffffffffu)
+            { victim = s; victim_age = 0xffffffffu; }   /* an empty slot beats any eviction */
+            continue;
+        }
+        /* Eviction candidate: the not-yet-queued entry that faulted longest ago. */
+        if (ios_stale_va_hits[s] < IOS_STALE_VA_HEAL_THRESHOLD && victim_age != 0xffffffffu &&
+            (victim == IOS_STALE_VA_MAX || now - ios_stale_va_clock[s] > victim_age))
+        {
+            victim = s;
+            victim_age = now - ios_stale_va_clock[s];
+        }
     }
-    if (n >= IOS_STALE_VA_MAX)
-    {
-        /* Table full: evict the coldest entry (boot one-shots sit at a
-         * handful of hits) so pathological late-comers — a new child's
-         * DXMT IAT — still get tracked. Only the single mach-handler
-         * thread calls this, so the read-modify-write is safe. */
-        int min_i = 0;
-        uint32_t min_h = ios_stale_va_hits[0];
-        for (i = 1; i < n; i++)
-            if (ios_stale_va_hits[i] < min_h) { min_h = ios_stale_va_hits[i]; min_i = i; }
-        if (min_h >= IOS_STALE_VA_HEAL_THRESHOLD) return;  /* everything hot — drop */
-        ios_stale_va_seen[min_i] = va;
-        ios_stale_va_hits[min_i] = 1;
-        return;
-    }
-    ios_stale_va_seen[n] = va;
-    ios_stale_va_hits[n] = 1;
-    ios_stale_va_seen_count = n + 1;
+    if (victim == IOS_STALE_VA_MAX) return;   /* window holds only queued VAs — drop */
+    if (!ios_stale_va_seen[victim]) ios_stale_va_seen_count++;
+    ios_stale_va_seen[victim] = va;
+    ios_stale_va_hits[victim] = 1;
+    ios_stale_va_clock[victim] = now;
 }
 
 static void *ios_stale_va_scanner( void *arg )
@@ -565,7 +588,7 @@ static void *ios_stale_va_scanner( void *arg )
         usleep( 100000 );
         while (head != __atomic_load_n( &ios_stale_va_tail, __ATOMIC_ACQUIRE ))
         {
-            uint64_t va = ios_stale_va_queue[head % IOS_STALE_VA_MAX];
+            uint64_t va = ios_stale_va_queue[head % IOS_STALE_VA_QUEUE];
             head++;
             __atomic_store_n( &ios_stale_va_head, head, __ATOMIC_RELEASE );
             if (do_heal)

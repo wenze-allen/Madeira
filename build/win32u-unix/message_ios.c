@@ -472,13 +472,21 @@ static BOOL init_window_call_params( struct win_proc_params *params, HWND hwnd, 
      * can resolve a NULL winproc (crash: blr NULL in call_window_proc).
      * Log func + resolved procW for the first few calls per process. */
     {
-        static int wp_cnt;
-        if (getenv("MADEIRA_DESKTOP") && wp_cnt++ < 30)
+        static int wp_cnt = -1;
+        int cur = __atomic_load_n( &wp_cnt, __ATOMIC_RELAXED );
+        if (cur < 30)
         {
-            struct win_proc_params tmp = { .func = params->func, .ansi = ansi };
-            get_winproc_params( &tmp, TRUE );
-            fprintf( stderr, "[winproc-dbg] hwnd=%p msg=0x%x func=%p -> procA=%p procW=%p\n",
-                     hwnd, msg, params->func, tmp.procA, tmp.procW );
+            if (cur < 0)
+                __atomic_compare_exchange_n( &wp_cnt, &cur, getenv("MADEIRA_DESKTOP") ? 0 : 30,
+                                             0, __ATOMIC_RELAXED, __ATOMIC_RELAXED );
+            if (__atomic_load_n( &wp_cnt, __ATOMIC_RELAXED ) < 30 &&
+                __atomic_fetch_add( &wp_cnt, 1, __ATOMIC_RELAXED ) < 30)
+            {
+                struct win_proc_params tmp = { .func = params->func, .ansi = ansi };
+                get_winproc_params( &tmp, TRUE );
+                fprintf( stderr, "[winproc-dbg] hwnd=%p msg=0x%x func=%p -> procA=%p procW=%p\n",
+                         hwnd, msg, params->func, tmp.procA, tmp.procW );
+            }
         }
     }
 
@@ -2613,6 +2621,21 @@ static WORD pointer_buttons_from_mouse_buttons( WORD mouse_flags )
     return pointer_flags;
 }
 
+#ifdef WINE_IOS
+/* ml2181: a button press on a window that is already active gives its
+ * top-level window keyboard focus when nothing in it has focus (Wine moves
+ * the focus only while activating). See winios_click_focus in driver_ios.c;
+ * MADEIRA_CLICK_FOCUS=0 turns it off. */
+extern int winios_click_focus( HWND hwnd, const char *why );
+
+static void ios_click_focus( const MSG *msg )
+{
+    if (msg->message == WM_LBUTTONDOWN || msg->message == WM_RBUTTONDOWN ||
+        msg->message == WM_MBUTTONDOWN || msg->message == WM_XBUTTONDOWN)
+        winios_click_focus( msg->hwnd, "click" );
+}
+#endif
+
 /***********************************************************************
  *          process_mouse_message
  *
@@ -2819,6 +2842,9 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
 
     if (!remove || info.hwndCapture)
     {
+#ifdef WINE_IOS
+        if (remove) ios_click_focus( msg );
+#endif
         msg->message = message;
         return TRUE;
     }
@@ -2858,7 +2884,41 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
                     /* fall through */
                 case MA_ACTIVATE:
                 case 0:
+#ifdef WINE_IOS
+                {
+                    /* iOS has no window manager to lift the inter-process
+                     * foreground lock on user clicks. Passing internal=TRUE
+                     * on real button-down clicks stops set_foreground_window()
+                     * from rejecting activation and silently setting eat_msg
+                     * (which drops child-HWND clicks like KiriKiri2 TScrollBox).
+                     * MADEIRA_CLICK_ACTIVATE=0 restores upstream internal=FALSE. */
+                    extern int dprintf( int fd, const char *fmt, ... );
+                    static int click_activate = -1;
+                    static int logged;
+                    BOOL internal;
+                    if (click_activate < 0)
+                    {
+                        const char *e = getenv( "MADEIRA_CLICK_ACTIVATE" ); /* 0: restore upstream foreground lock on mouse clicks */
+                        click_activate = !(e && e[0] == '0' && !e[1]);
+                    }
+                    internal = click_activate &&
+                        (msg->message == WM_LBUTTONDOWN ||
+                         msg->message == WM_RBUTTONDOWN ||
+                         msg->message == WM_MBUTTONDOWN);
+                    if (!set_foreground_window( hwndTop, TRUE, internal ))
+                    {
+                        eat_msg = TRUE;
+                        if (logged < 8)
+                        {
+                            logged++;
+                            dprintf( 2, "[click-eat] set_foreground_window(hwndTop=%p, internal=%d) failed for msg=0x%x hwnd=%p; dropping click (MADEIRA_CLICK_ACTIVATE=%d)\n",
+                                     hwndTop, (int)internal, msg->message, msg->hwnd, click_activate );
+                        }
+                    }
+                }
+#else
                     if (!set_foreground_window( hwndTop, TRUE, FALSE )) eat_msg = TRUE;
+#endif
                     break;
                 default:
                     WARN( "unknown WM_MOUSEACTIVATE code %d\n", ret );
@@ -2866,6 +2926,9 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
                 }
             }
         }
+#ifdef WINE_IOS
+        ios_click_focus( msg );
+#endif
     }
 
     /* send the WM_SETCURSOR message */
@@ -3500,14 +3563,16 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
             ios_slice = (d && *d == '1');
         }
         /* game mode: the thread that shows a launcher / message box over
-         * the game slices too (driver_ios.c winios_input_wake_thread) */
-        if (!ios_slice && !winios_input_wake_thread())
+         * the game (or waits while Winios is pacing a mouse release / paste)
+         * slices too (driver_ios.c winios_input_wake_thread) */
+        for (;;)
         {
-            do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
-            while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
-        }
-        else for (;;)
-        {
+            if (!ios_slice && !winios_input_wake_thread())
+            {
+                do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
+                while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
+                break;
+            }
             LARGE_INTEGER slice_time, snow, *slice;
 
             slice = get_nt_timeout( &slice_time, 16 );

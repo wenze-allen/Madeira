@@ -165,6 +165,44 @@ compile_one "$BUILD_DIR/nsi_ip_ios.c" "nsi_ip"
 # /usr/lib/libresolv.9.dylib through dlopen, so nothing is added to the app's link.
 compile_unixlib "$BUILD_DIR/dnsapi_unixlib_ios.c" "dnsapi_unixlib" "dnsapi" \
     -I"$WINE_SRC/dlls/dnsapi"
+
+# OpenGL: opengl32's unix side (wrappers + generated thunks). It dispatches to
+# win32u's WGL layer, whose iOS driver is build/win32u-unix/opengl_ios.c.
+#
+# [gl-wow64-patch] The wine pin's opengl32 thunks pass a 32-bit program's
+# pointers straight through (ULongToPtr). Here a 32-bit program's memory sits
+# in a window at a high base, so those raw values point at nothing: every
+# 32-bit OpenGL game (Binding of Isaac, Escapists 2, Mafia, Inscryption) died
+# while OPENGL32.dll attached its first thread, reading TEB32+0xfdc at a bare
+# address like 0x302fdc ("OPENGL32.dll failed to initialize", c0000142).
+# patches/wine-opengl-winios.patch has the converted thunks, but it was a
+# manual step (docs/BUILDING.md), so a build from a clean wine tree left it
+# out. Apply it here when the tree does not have it yet.
+# MADEIRA_WINE_OPENGL_PATCH=0 builds the tree as it is.
+OPENGL_PATCH="$REPO_ROOT/patches/wine-opengl-winios.patch"
+if [ "${MADEIRA_WINE_OPENGL_PATCH:-1}" != 0 ]; then
+    if git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH" >/dev/null 2>&1; then
+        echo "  [gl-wow64-patch] wine-opengl-winios.patch already in the wine tree"
+    elif git -C "$WINE_SRC" apply --check "$OPENGL_PATCH"; then
+        git -C "$WINE_SRC" apply "$OPENGL_PATCH"
+        echo "  [gl-wow64-patch] applied wine-opengl-winios.patch to the wine tree"
+    else
+        echo "ERROR: [gl-wow64-patch] patches/wine-opengl-winios.patch neither applies to nor is in the wine tree" >&2
+        echo "       (32-bit OpenGL games would crash at start). MADEIRA_WINE_OPENGL_PATCH=0 builds without it." >&2
+        exit 1
+    fi
+    grep -q 'ios_wow_host_ptr( teb32 )' "$WINE_SRC/dlls/opengl32/unix_private.h" || {
+        echo "ERROR: [gl-wow64-patch] dlls/opengl32/unix_private.h still converts the 32-bit TEB with ULongToPtr" >&2
+        exit 1
+    }
+else
+    echo "  [gl-wow64-patch] MADEIRA_WINE_OPENGL_PATCH=0: opengl32 built from the wine tree as it is"
+fi
+compile_unixlib "$WINE_SRC/dlls/opengl32/unix_wgl.c" "opengl32_wgl" "opengl32" \
+    -I"$WINE_SRC/dlls/opengl32"
+compile_unixlib "$WINE_SRC/dlls/opengl32/unix_thunks.c" "opengl32_thunks" "opengl32" \
+    -I"$WINE_SRC/dlls/opengl32"
+
 # MADEIRA 2026-09-19: winegstreamer's unix side is GStreamer, which does not
 # exist on iOS -- so the Windows WMA decoder MFT (CLSID_CWMADecMediaObject ->
 # wmadmod.dll -> CLSID_wg_wma_decoder in winegstreamer.dll) was absent and
@@ -263,7 +301,7 @@ ar rcs "$OBJ_DIR/libntdll_unix.a" \
     "$OBJ_DIR/nsi_network_ios.o" "$OBJ_DIR/nsi_ndis.o" "$OBJ_DIR/nsi_ip.o" \
     "$OBJ_DIR/gnutls_symtab_ios.o" "$OBJ_DIR/ws2_32_unixlib.o" \
     "$OBJ_DIR/bcrypt_unixlib.o" "$OBJ_DIR/secur32_unixlib.o" "$OBJ_DIR/crypt32_unixlib.o" \
-    "$OBJ_DIR/dwrite_unixlib.o" "$OBJ_DIR/dnsapi_unixlib.o" \
+    "$OBJ_DIR/dwrite_unixlib.o" "$OBJ_DIR/dnsapi_unixlib.o" "$OBJ_DIR/opengl32_wgl.o" "$OBJ_DIR/opengl32_thunks.o" \
     "$OBJ_DIR/winegstreamer_unixlib.o" "$OBJ_DIR/wg_parser_apple_ios.o" \
     "$OBJ_DIR/cdrom.o" "$OBJ_DIR/debug.o" "$OBJ_DIR/env.o" "$OBJ_DIR/file.o" \
     "$OBJ_DIR/loader.o" "$OBJ_DIR/loadorder.o" "$OBJ_DIR/process.o" "$OBJ_DIR/registry.o" \

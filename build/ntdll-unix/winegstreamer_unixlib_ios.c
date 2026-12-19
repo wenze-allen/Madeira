@@ -5408,6 +5408,34 @@ struct wg_transform_ops
     NTSTATUS (*flush)( wg_transform_t handle );
 };
 
+#include "wg_transform_apple_ios.c"
+
+static BOOL h264_claims( const struct wg_transform_create_params *params )
+{
+    const MFVIDEOFORMAT *in = video_format( &params->input_type );
+    return in && is_h264_subtype( &in->guidFormat );
+}
+
+static BOOL aac_claims( const struct wg_transform_create_params *params )
+{
+    const WAVEFORMATEX *in = audio_format( &params->input_type );
+    return in && is_aac_tag( format_tag( in, params->input_type.format_size ) );
+}
+
+static const struct wg_transform_ops h264_transform_ops =
+{
+    "h264", MADEIRA_WG_H264_TRANSFORM_MAGIC, h264_claims, h264_transform_create, h264_transform_destroy,
+    h264_transform_get_output_type, h264_transform_set_output_type, h264_transform_push_data,
+    h264_transform_read_data, h264_transform_get_status, h264_transform_drain, h264_transform_flush,
+};
+
+static const struct wg_transform_ops aac_transform_ops =
+{
+    "aac", MADEIRA_WG_AAC_TRANSFORM_MAGIC, aac_claims, aac_transform_create, aac_transform_destroy,
+    aac_transform_get_output_type, aac_transform_set_output_type, aac_transform_push_data,
+    aac_transform_read_data, aac_transform_get_status, aac_transform_drain, aac_transform_flush,
+};
+
 static const struct wg_transform_ops rs_transform_ops =
 {
     "resampler", MADEIRA_WG_RESAMPLER_MAGIC, rs_claims, rs_create, rs_destroy, rs_get_output_type,
@@ -5439,11 +5467,14 @@ static const struct wg_transform_ops wmv_transform_ops =
     wmv_set_output_type, wmv_push_data, wmv_read_data, wmv_get_status, wmv_drain, wmv_flush,
 };
 
-/* In claim order: raw audio is the resampler's, MPEG audio the MPEG audio
+/* H.264 and AAC must be claimed before the generic video and audio handlers.
+ * Otherwise raw audio is the resampler's, MPEG audio the MPEG audio
  * decoder's, other audio the WMA decoder's; raw video is the video converter's,
  * ahead of the WMV/MPEG decoder which claims the remaining video inputs. */
 static const struct wg_transform_ops *const transform_kinds[] =
 {
+    &h264_transform_ops,
+    &aac_transform_ops,
     &rs_transform_ops,
     &mpa_transform_ops,
     &wma_transform_ops,

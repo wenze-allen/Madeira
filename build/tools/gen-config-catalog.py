@@ -43,6 +43,58 @@ INT_READERS = {"madeira_cfg_int", "mad_cfg_int_pe"}
 # Titles, kinds and fixed choices for options with a dedicated Settings row.
 # "choices" are (value, label); the empty value means "remove the key".
 OVERLAY = {
+    "env.MADEIRA_VDCFG_PATH": {"category": "Windows, display & input", "title": "QueryDisplayConfig lists the monitor's path",
+                "kind": "bool", "default": "0",
+                "note": "Default off: success with no path, as before. 1: QueryDisplayConfig returns the virtual monitor's one path "
+                        "(source and target mode, the desktop size) and DisplayConfigGetDeviceInfo names its source, target and "
+                        "adapter and answers its preferred mode and colour info, for a game that builds its fullscreen window from "
+                        "the paths (Unity, e.g. REPLACED: white screen)."},
+    "env.MADEIRA_VCRT_ARM64_KEY": {"category": "Wine core (ntdll)", "title": "ARM64 Visual C++ runtime marker", "kind": "text", "default": "",
+                "note": "Default empty: nothing written. 1 (or a version such as 14.50.35717): the session has the ARM64 Visual "
+                        "C++ 2015-2022 redistributable's Installed marker (volatile keys; one the prefix has is left alone), for "
+                        "an Unreal bootstrap program that sees an ARM64 machine and stops asking for that redistributable "
+                        "(exit 0x2329). Read at session start."},
+    "env.MADEIRA_VCRT_ARM64_AUTO": {"category": "Wine core (ntdll)", "title": "ARM64 Visual C++ marker for Unreal games", "kind": "bool", "default": "1",
+                "note": "Default on: a game with an Unreal Engine folder (Engine\\Binaries or Engine\\Extras) starts with "
+                        "env.MADEIRA_VCRT_ARM64_KEY = 1, so its bootstrap stops asking for the ARM64 Visual C++ redistributable "
+                        "(Satisfactory, Subnautica 2). A MADEIRA_VCRT_ARM64_KEY line in madeira.cfg or the game's config wins. "
+                        "0: only such a line sets it. Read at launch."},
+    "env.MADEIRA_JIT_POOL_AUTO": {"category": "Memory & JIT pool", "title": "Bigger JIT pool for a game that ran out",
+                "kind": "bool", "default": "1",
+                "note": "Default on. A library game whose session logs [jit-pool] EXHAUSTED gets pool-split = 1 and "
+                        "env.MADEIRA_X64_IMAGE_NOCOPY = 1 added to its own config (a key it already sets, to any value, "
+                        "stays as it is), and the alert after the session asks for Madeira to be reopened, since the pool "
+                        "is set up once per app run. 0: nothing is added. Read when the pool runs out."},
+    "env.MADEIRA_D3D11_OCCLUSION_NO_FLUSH": {"category": "Direct3D 9/10/11 (DXMT)",
+                "title": "Direct3D 11: skip mid-frame flush on End(OCCLUSION)",
+                "kind": "bool", "default": "1",
+                "sources": ["build/dxmt-patches/0007-dxmt-occlusion-no-flush-and-bc-stream-quiet.patch"],
+                "note": "1 (default): stops End(D3D11_QUERY_OCCLUSION / OCCLUSION_PREDICATE) from setting promote_flush=true, avoiding extra Metal command-buffer splits mid-frame while GetData() and Present() still submit on demand. 0: restores promote_flush on End(OCCLUSION). Read once per session."},
+    "env.DXMT_CLEAR_DISCARD_STORE": {"category": "Direct3D 9/10/11 (DXMT)",
+                "title": "Direct3D 11: discard dead color stores before full clears",
+                "kind": "bool", "default": "1",
+                "sources": ["dxmt/src/dxmt/dxmt_context.cpp", "build/dxmt-patches/0006-dxmt-clear-discard-store-x64.patch"],
+                "note": "1 (default on both 32-bit and 64-bit): marks dead color attachment stores as WMTStoreActionDontCare when the next pass immediately full-clears the target, avoiding redundant TBDR tile-buffer writebacks on Apple Silicon. 0: keeps store actions unchanged. Read once per session."},
+    "env.MADEIRA_D3D11_GETDATA_PARK": {"category": "Direct3D 9/10/11 (DXMT)",
+                "title": "Direct3D 11: park tight GetData() query spin loops",
+                "kind": "bool", "default": "1", "sources": ["build/dxmt-patches/0004-d3d11-getdata-bounded-park.patch"],
+                "note": "1 (default): after a tight burst of S_FALSE GetData() polls on D3D11 EVENT/TIMESTAMP/OCCLUSION/OCCLUSION_PREDICATE queries, flushes only if the query's chunk is still unsubmitted and cooperatively parks on WaitCPUFenceBounded(250 us) without holding the immediate-context lock, preventing tight IOKit/IOGPU and RHIThread spins on UE5. 0: unthrottled polling, as before. Read once per session."},
+    "env.MADEIRA_CLICK_ACTIVATE": {"category": "Windows, display & input", "title": "Input: allow user clicks to activate child windows",
+                "kind": "bool", "default": "1",
+                "note": "1 (default): real mouse button-down clicks use the internal foreground path on iOS so Wine's cross-process foreground lock cannot reject WM_MOUSEACTIVATE and silently eat clicks on child HWNDs (such as KiriKiri2 canvases), and direct top-level clicks promote foreground focus. 0: restore stock non-internal set_foreground_window behaviour."},
+    "env.MADEIRA_INPUT_TAP_PACE": {"category": "Windows, display & input", "title": "Input: pace synthetic mouse and key taps",
+                "kind": "bool", "default": "1",
+                "note": "1 (default): holds synthetic mouse button-up and key-up releases at least 40 ms after press in Winios so frame-polled games (UE5, Artemis, KiriKiri2, DirectInput) never miss same-frame down+up taps, waking idle GetMessage() threads until drained. 0: dispatch releases immediately without pacing."},
+    "env.MADEIRA_FUTEX_FASTPATH": {"category": "Synchronisation",
+                "title": "ntdll: zero-waiter futex wake fastpath",
+                "kind": "bool", "default": "1", "sources": ["wine/dlls/ntdll/sync.c"],
+                "note": "On by default. Tracks active waiters per futex bucket with Dekker memory ordering so "
+                        "RtlWakeAddressSingle and RtlWakeAddressAll skip the per-bucket spinlock CAS bounce when no "
+                        "thread is waiting in that bucket. 0: always take the bucket spinlock on wake, as before. "
+                        "Read once by the loader before application threads run."},
+    "env.MADEIRA_MF_D3D_VIDEO": {"category": "Media", "title": "Media Foundation: D3D11-aware video output",
+                "kind": "bool", "default": "0", "sources": ["wine/dlls/winegstreamer/video_decoder.c"],
+                "note": "0 (default): winegstreamer's video_decoder MFT advertises MF_SA_D3D_AWARE=0 and MF_SA_D3D11_AWARE=0 and delivers CPU 2D-buffer NV12 frames (with an enlarged 16/32 software sample pool), avoiding DXMT's unsupported DXGI_FORMAT_NV12 D3D11 video surfaces for ElectraPlayer/UE5. 1: restore stock Wine D3D11-aware video output. Read when the MFT is created."},
     # DXMT's Direct3D 9 format gate reads it (dxmt/src/d3d9/d3d9_format.cpp, isColorRTFormat).
     "env.MADEIRA_D3D9_LUMINANCE_RT": {"category": "Direct3D 9/10/11 (DXMT)",
                 "title": "Direct3D 9: luminance formats as render targets",
@@ -477,8 +529,8 @@ OVERLAY = {
     "eco": { "note": 'Runs guest threads at a lower iOS QoS class so the system favours efficiency and saves power; can cost speed. Class chosen by eco-qos.',"title": "Eco scheduling"},
     "eco-qos": {"title": "Eco QoS class", "kind": "choice", "note": "The QoS class guest threads run at while eco is on.",
                 "choices": [("", "Utility (default)"), ("background", "Background"), ("initiated", "User initiated")]},
-    "env.MADEIRA_WG_VIDEO": {"title": "Media: MP4 video (32-bit programs)",
-                "note": "0 limits the media parser to MP3/WAV; by default MP4 with H.264/HEVC video decodes through VideoToolbox."},
+    "env.MADEIRA_WG_VIDEO": {"category": "Media", "title": "Media: MP4/H.264 video via VideoToolbox",
+                "note": "0 limits the media parser to MP3/WAV and disables VideoToolbox H.264/AAC wg_transform; by default MP4 and H.264/HEVC video decode through VideoToolbox."},
     "env.MADEIRA_WG_AVI": {"title": "Media: AVI movies (32-bit programs)",
                 "note": "0 refuses AVI files at connect again; by default an AVI movie (MPEG-4/Xvid/DivX, MJPEG, "
                         "Cinepak, MS Video 1, MS RLE, Indeo 3-5, raw video; PCM, ADPCM, A-law/mu-law, MPEG audio) "

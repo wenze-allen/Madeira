@@ -99,6 +99,7 @@ for src in $WINE_SRC/dlls/win32u/*.c $WINE_SRC/dlls/win32u/dibdrv/*.c; do
             ;;
         driver)
             compile_one "$BUILD_DIR/driver_ios.c" "driver"
+            compile_one "$BUILD_DIR/opengl_ios.c" "opengl_ios"
             continue
             ;;
         message)

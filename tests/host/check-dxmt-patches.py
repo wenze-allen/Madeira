@@ -7,7 +7,7 @@ Checks:
      patch in order.
   2. The dxmt gitlink is at 3d62913 (or a descendant), and running the real
      build/dxmt-patches/apply.sh against an exported copy of that pin applies
-     both patches in order, is idempotent on a second run, reverts them in
+     all patches in order, is idempotent on a second run, reverts them in
      reverse order under --revert leaving a clean tree, and fails cleanly when a
      broken patch is added.
   3. build/dxmt-ios/build.sh runs apply.sh before computing the shader-cache
@@ -59,8 +59,7 @@ def dxmt_git_cmd(*args: str):
 
 # 1. Patch series files and README
 patch_files = [p.name for p in sorted(patches_dir.glob('*.patch'))]
-check(patch_files == ['0001-airconv-tessellation-atomic.patch',
-                      '0002-d3d9-index-range-per-draw.patch'],
+check(patch_files == ['0001-airconv-tessellation-atomic.patch', '0002-d3d9-index-range-per-draw.patch', '0003-resource-initializer-uaf-and-ref-guard.patch', '0004-d3d11-getdata-bounded-park.patch', '0005-dynamic-linear-texture-pitch-and-sync.patch', '0006-dxmt-clear-discard-store-x64.patch', '0007-dxmt-occlusion-no-flush-and-bc-stream-quiet.patch'],
       'patch series is numbered in order: %r' % patch_files)
 readme = (patches_dir / 'README.md').read_text(encoding='utf-8')
 for name in patch_files:
@@ -83,8 +82,7 @@ if len(pin) == 40 and dxmt_git_cmd('rev-parse', '--git-dir') is not None:
         work_dxmt = fake_root / 'dxmt'
         work_dxmt.mkdir(parents=True)
         arch = subprocess.Popen(dxmt_git_cmd('archive', pin,
-                                             'src/airconv/shaders/air_tessellation.metal',
-                                             'src/d3d9/'),
+                                             'src/'),
                                 stdout=subprocess.PIPE)
         subprocess.run(['tar', '-xf', '-', '-C', str(work_dxmt)], stdin=arch.stdout, check=True)
         arch.wait()
@@ -96,23 +94,20 @@ if len(pin) == 40 and dxmt_git_cmd('rev-parse', '--git-dir') is not None:
         apply_sh = fake_root / 'build/dxmt-patches/apply.sh'
         r1 = subprocess.run(['bash', str(apply_sh)], capture_output=True, text=True)
         check(r1.returncode == 0 and r1.stdout.splitlines() == [
-            'dxmt-patches: applied 0001-airconv-tessellation-atomic.patch',
-            'dxmt-patches: applied 0002-d3d9-index-range-per-draw.patch',
-        ], 'apply.sh applies 0001 then 0002 cleanly on pinned dxmt %s' % pin[:7])
+            f'dxmt-patches: applied {name}' for name in patch_files
+        ], 'apply.sh applies the series cleanly on pinned dxmt %s' % pin[:7])
 
         r2 = subprocess.run(['bash', str(apply_sh)], capture_output=True, text=True)
         check(r2.returncode == 0 and r2.stdout.splitlines() == [
-            'dxmt-patches: 0001-airconv-tessellation-atomic.patch already applied',
-            'dxmt-patches: 0002-d3d9-index-range-per-draw.patch already applied',
+            f'dxmt-patches: {name} already applied' for name in patch_files
         ], 'apply.sh is idempotent when patches are already applied')
 
         r3 = subprocess.run(['bash', str(apply_sh), '--revert'], capture_output=True, text=True)
         status = subprocess.run(['git', 'status', '--porcelain'], cwd=work_dxmt,
                                 capture_output=True, text=True).stdout
         check(r3.returncode == 0 and r3.stdout.splitlines() == [
-            'dxmt-patches: reverted 0002-d3d9-index-range-per-draw.patch',
-            'dxmt-patches: reverted 0001-airconv-tessellation-atomic.patch',
-        ] and status == '', 'apply.sh --revert removes 0002 then 0001 and leaves a clean tree')
+            f'dxmt-patches: reverted {name}' for name in reversed(patch_files)
+        ] and status == '', 'apply.sh --revert removes the series in reverse and leaves a clean tree')
 
         (fake_root / 'build/dxmt-patches/0003-broken.patch').write_text(
             'diff --git a/src/d3d9/d3d9_buffer.cpp b/src/d3d9/d3d9_buffer.cpp\n'

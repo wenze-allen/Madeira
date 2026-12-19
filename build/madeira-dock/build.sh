@@ -19,6 +19,11 @@ set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$DIR/../.." && pwd)"
 SRC="$REPO_ROOT/madeira-dock"
+PATCH="$REPO_ROOT/build/dock-patches/0004-main-report-a-crash-before-the-host-ends.patch"
+if ! git -C "$SRC" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+    git -C "$SRC" apply --check "$PATCH"
+    git -C "$SRC" apply "$PATCH"
+fi
 MINGW="${LLVM_MINGW:-$REPO_ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin}"
 CC="$MINGW/x86_64-w64-mingw32-clang"
 OUT="$REPO_ROOT/app/Madeira/arm64ec-windows"

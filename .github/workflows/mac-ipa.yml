@@ -109,7 +109,6 @@ jobs:
           # keep this rm -rf so an older OVERLAY_TAG can never slip a stale 1f617cd archive through
           # (and tests/host/check-dxmt-patches.py pins this guard).
           rm -rf reuse/app/Madeira/libdxmt_combined.a reuse/build/dxmt-ios
-          rm -f "$RUNNER_TEMP/$OVERLAY_ASSET"
 
       - name: Restore LLVM for iOS
         id: cache-llvm-ios
@@ -148,7 +147,12 @@ jobs:
           restore-keys: mac-build-v1-
 
       - name: Plan
-        run: build/build-mac-reuse.sh --plan
+        run: |
+          # Rebuild ntdll for the shared waiter count on all guest architectures.
+          sed -i '' 's/^I386_REBUILD="mf /I386_REBUILD="ntdll mf /' build/build-mac-reuse.sh
+          grep -q '^I386_REBUILD="ntdll mf ' build/build-mac-reuse.sh
+          rm -f "$RUNNER_TEMP/$OVERLAY_ASSET"
+          build/build-mac-reuse.sh --plan
 
       - name: Build
         env:
@@ -156,6 +160,7 @@ jobs:
         run: |
           export JOBS="$(sysctl -n hw.ncpu)"
           build/build-mac-reuse.sh
+          python3 tests/host/check-wine-opengl-patch.py --lib app/Madeira/libntdll_unix.a
 
       - name: Save LLVM for iOS
         if: always() && steps.cache-llvm-ios.outputs.cache-hit != 'true' && hashFiles('toolchains/mac-build/stamps/llvm-ios') != ''

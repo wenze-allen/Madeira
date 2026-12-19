@@ -91,10 +91,19 @@ static inline void ios_note_guest_delivery( uint64_t thread )
  * Returns 1 (written), -1 (refused: a page of the store has no alias) or 0
  * (not a crossing store this helper decodes; the per-encoding cases run).
  * ml1292: also called by the thread sampler (server_ios.c) to complete a store
- * the kernel keeps faulting on, with the thread suspended. */
+ * the kernel keeps faulting on, with the thread suspended.
+ *
+ * When it refuses because a page of the store still has FEX's write
+ * protection (it holds translated code), *blocked (if given) names that page,
+ * so the caller can hand FEX that page's fault. The host reports the store's
+ * first byte as the fault address, so without this FEX only ever sees the
+ * first page, which is already writable: it "handles" the fault, the store
+ * retries, and the thread loops on it forever. Slay the Spire 2 sat on its
+ * first frame that way (2.1 million retries of one STUR at ...fffc) with
+ * env.MADEIRA_SMC_HOT_PAGE = 0, where no page ever stops being protected. */
 int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
                                      const arm_neon_state64_t *neon,
-                                     uintptr_t rx, uintptr_t rw, size_t sz )
+                                     uintptr_t rx, uintptr_t rw, size_t sz, uintptr_t *blocked )
 {
     extern uintptr_t ios_jit_anon_alias_lookup( uintptr_t fault_addr );
     extern void ios_jit_anon_alias_note_write( unsigned long long );
@@ -153,6 +162,7 @@ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
     }
     else return 0;
 
+    if (blocked) *blocked = 0;
     if (ea > UINTPTR_MAX - (bytes - 1)) return -1;
     if (((ea ^ (ea + bytes - 1)) & ~(uint64_t)0x3fff) == 0) return 0;   /* within one page */
     if (v && !neon) return 0;
@@ -177,9 +187,21 @@ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
         if (len > 0x4000 - (a & 0x3fff)) len = 0x4000 - (unsigned)(a & 0x3fff);
         part_rw[parts] = (rx && rw && len <= sz && a >= rx && a - rx <= sz - len)
                          ? rw + (a - rx) : ios_write_alias( (uintptr_t)a );
-        if (part_rw[parts] && (ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1 ||
-            (honor_guest_prot && (ios_alias_write_is_trapped( a ) || ios_alias_write_is_trapped( a + len - 1 )))))
+        if (part_rw[parts] && ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1)
             return -1;
+        if (part_rw[parts] && honor_guest_prot)
+        {
+            /* A part is at most 32 bytes, so its two ends cover every 4 KB
+             * protection page it touches. Name the protected one. */
+            uintptr_t trap = ios_alias_write_is_trapped( a ) ? (uintptr_t)a
+                           : ios_alias_write_is_trapped( a + len - 1 ) ? (uintptr_t)(a + len - 1) & ~(uintptr_t)0xfff
+                           : 0;
+            if (trap)
+            {
+                if (blocked) *blocked = trap;
+                return -1;
+            }
+        }
         if (!part_rw[parts])
         {
             /* A page with no alias that is plain writable memory (the aliased page is
@@ -2280,11 +2302,26 @@ static void *ios_mach_exception_thread( void *arg )
                      * 16-byte copies are correct. Rn==31 is SP, never __x[31]. */
                     /* ml1289: a store that crosses a 16 KB page is written per page here;
                      * every other store goes on to its per-encoding case below. */
+                    uintptr_t split_blocked = 0;
                     const int split_r = ios_store_split_crossing( insn, &state, have_neon ? &neon_state : NULL,
-                                                                  rx, rw, sz );
+                                                                  rx, rw, sz, &split_blocked );
                     if (split_r)
                     {
                         if (split_r > 0) emulated = 1;
+                        /* A later page of the store still holds FEX's write
+                         * protection: give FEX that page's fault (it invalidates
+                         * the page and restores write), and the retried store
+                         * then completes here. PC and registers are untouched. */
+                        else if (split_blocked && honor_guest_prot)
+                        {
+                            static unsigned split_blocked_logs;
+                            if (split_blocked_logs++ < 16)
+                                dprintf( STDERR_FILENO, "[split-store] dispatching the protected page 0x%llx "
+                                         "of a crossing store (insn=0x%08x fault=0x%llx)\n",
+                                         (unsigned long long)split_blocked, insn, (unsigned long long)fault_addr );
+                            fault_addr = split_blocked;
+                            goto dispatch_guest_fault;
+                        }
                     }
                     else if (have_neon && (insn & 0xFE400000) == 0xAC000000)
                     {

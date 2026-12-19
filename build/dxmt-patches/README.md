@@ -17,3 +17,15 @@ The `dxmt` submodule pin does not change. (The mechanism is upstream's, from
 
 A patch must apply on the current `dxmt` pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).
+
+## Additional December fixes
+
+- `0003-resource-initializer-uaf-and-ref-guard.patch` keeps the initializer alive through completion and guards reference counts.
+- `0004-d3d11-getdata-bounded-park.patch` bounds GetData polling and parks the thread after repeated misses.
+- `0005-dynamic-linear-texture-pitch-and-sync.patch` uses the mapped row pitch and synchronizes dynamic texture reads.
+- `0006-dxmt-clear-discard-store-x64.patch` keeps cleared attachments for x64 clients.
+- `0007-dxmt-occlusion-no-flush-and-bc-stream-quiet.patch` avoids unnecessary occlusion query flushes and reduces BC upload logging.
+
+The earlier behavior is available with `env.DXMT_CLEAR_DISCARD_STORE = 0` and
+`env.MADEIRA_D3D11_OCCLUSION_NO_FLUSH = 0`. The corresponding checks are
+tests/host/check-dxmt-clear-discard-store-x64.py and tests/host/check-dxmt-occlusion-no-flush.py.

@@ -15,6 +15,7 @@
 // Register the CAMetalLayer that DXMT-rendered content should go into.
 // Must be called before the first D3D11 swapchain is created.
 void madeira_display_set_layer(CAMetalLayer *layer);
+CAMetalLayer *madeira_display_layer_for_hwnd(void *hwnd);
 
 // Posted (on the main queue) when the guest's virtual monitor changes size.
 extern NSString * const MadeiraDisplayModeChangedNotification;

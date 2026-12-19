@@ -23,7 +23,7 @@ build/ntdll-unix/signal_arm64_ios.c against a fake clock and checks:
     their 3rd fault;
   - redelivery terminal: two threads that shared an old slot both reach 2000; a protection
     change between two deliveries starts a new run (MADEIRA_REDELIV_VPROTECT);
-  - stale-heal ring: each hot VA queued once; 1024 VAs x 256 faults with no
+  - stale-heal ring: each hot VA queued once; 256 VAs x 256 faults with no
     drain (in turn, or one VA after another) never fills the ring; a ring that
     is full refuses instead of overwriting, and the VA is queued at its next
     fault once there is room.
@@ -54,7 +54,7 @@ stuck = between('static struct ios_guard_table stk_tab;', '                     
 deliv = between('static volatile unsigned ios_guest_deliv_seq[16];', '__ATOMIC_RELEASE );\n}')
 rep = between('static struct ios_guard_table rep_tab;', 'if (++rep_n[slot] < 3) return 0;')
 redeliv = between('static struct ios_guard_table redeliv_tab;', 'storm forming rev=ml461\\n",\n                     (unsigned long long)pc, (unsigned long long)fault_addr );')
-heal = between('#define IOS_STALE_VA_MAX 256', 'static void *ios_stale_va_scanner( void *arg )').rsplit('static void *', 1)[0]
+heal = between('#define IOS_STALE_VA_MAX 4096', 'static void *ios_stale_va_scanner( void *arg )').rsplit('static void *', 1)[0]
 
 # The old schemes are gone from every guard.
 for old in ('xr_pg[16]', 'rr_pg[16]', 'rep[16]', 'redeliv[16]', 'stk[16]', 'static volatile uint64_t stuck_page;'):
@@ -224,22 +224,20 @@ int main( void )
         assert( redeliv_count( 0x1301, 0x140003000ull, 0x30 ) == 2 );
     }
 
-    /* stale-heal ring: 1024 VAs x 256 faults, nothing drained, in turn and one after another */
+    /* stale-heal ring: 256 VAs x 256 faults, nothing drained, in turn and one after another */
     for (k = 0; k < 256; k++)
-        for (i = 0; i < 1024; i++) ios_stale_va_enqueue( 0x7100000000ull + (uint64_t)i * 16 );
+        for (i = 0; i < IOS_STALE_VA_QUEUE; i++) ios_stale_va_enqueue( 0x7100000000ull + (uint64_t)i * 16 );
     assert( ios_stale_va_tail <= IOS_STALE_VA_MAX && ios_stale_va_ring_full == 0 );
     memset( ios_stale_va_seen, 0, sizeof(ios_stale_va_seen) );
     memset( ios_stale_va_hits, 0, sizeof(ios_stale_va_hits) );
     memset( ios_stale_va_queue, 0, sizeof(ios_stale_va_queue) );
     ios_stale_va_seen_count = ios_stale_va_tail = ios_stale_va_head = 0;
-    for (i = 0; i < 1024; i++)
+    for (i = 0; i < IOS_STALE_VA_QUEUE; i++)
         for (k = 0; k < 256; k++) ios_stale_va_enqueue( 0x7100000000ull + (uint64_t)i * 16 );
     assert( ios_stale_va_tail == 256 && ios_stale_va_ring_full == 0 );
     for (i = 0; i < 256; i++) assert( ios_stale_va_queue[i] == 0x7100000000ull + (uint64_t)i * 16 );
     /* a full ring refuses and asks again at the VA's next fault */
-    ios_stale_va_seen_count = 1; ios_stale_va_seen[0] = 0x7200000000ull;
-    ios_stale_va_hits[0] = IOS_STALE_VA_HEAL_THRESHOLD - 1;
-    ios_stale_va_enqueue( 0x7200000000ull );
+    for (k = 0; k < IOS_STALE_VA_HEAL_THRESHOLD; k++) ios_stale_va_enqueue( 0x7200000000ull );
     assert( ios_stale_va_tail == 256 && ios_stale_va_ring_full == 1 );
     __atomic_store_n( &ios_stale_va_head, 1, __ATOMIC_RELEASE );
     ios_stale_va_enqueue( 0x7200000000ull );

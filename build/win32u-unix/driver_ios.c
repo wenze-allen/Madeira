@@ -53,6 +53,7 @@ static WCHAR driver_load_error[80];
  * a missing impl resolves to NULL and SET_USER_FUNC falls back. */
 extern BOOL winios_pCreateWindow( HWND hwnd ) __attribute__((weak));
 extern BOOL winios_pProcessEvents( DWORD mask ) __attribute__((weak));
+extern int winios_has_pending_paced_input( void ) __attribute__((weak));
 extern void winios_pSetCursor( HWND hwnd, HCURSOR cursor ) __attribute__((weak));
 extern void winios_pDestroyCursorIcon( HCURSOR cursor ) __attribute__((weak));
 extern void winios_pDestroyWindow( HWND hwnd ) __attribute__((weak));
@@ -437,13 +438,65 @@ int winios_drv_post_restore( HWND hwnd )
     return NtUserPostMessage( hwnd, WM_SYSCOMMAND, SC_RESTORE, 0 ) ? 1 : 0;
 }
 
+/* Give an active top-level window keyboard focus on direct input. */
+int winios_click_focus( HWND hwnd, const char *why )
+{
+    static int enabled = -1;
+    static int click_activate = -1;
+    static LONG logged;
+    GUITHREADINFO info;
+    HWND root, focus;
+    DWORD style;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_CLICK_FOCUS" );  /* 0: a tap or click on an active window leaves its keyboard focus as it is */
+        enabled = !(e && e[0] == '0' && !e[1]);
+    }
+    if (click_activate < 0)
+    {
+        const char *e = getenv( "MADEIRA_CLICK_ACTIVATE" );
+        click_activate = !(e && e[0] == '0' && !e[1]);
+    }
+    if (!hwnd) return 0;
+    if (!(root = NtUserGetAncestor( hwnd, GA_ROOT ))) return 0;
+    if (get_window_thread( root, NULL ) != GetCurrentThreadId()) return 0;
+    info.cbSize = sizeof(info);
+    if (!NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info )) return 0;
+    if (info.hwndActive != root) return 0;
+    if (info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE)) return 0;
+    style = get_window_long( root, GWL_STYLE );
+    if (style & (WS_MINIMIZE | WS_DISABLED)) return 0;
+
+    /* If a direct click landed on a top-level window that is already its
+     * thread's active window (so process_mouse_message skipped WM_MOUSEACTIVATE)
+     * while nobody or another process holds foreground, promote it cleanly. */
+    if (click_activate && hwnd == root && why && !strcmp( why, "click" ) &&
+        NtUserGetForegroundWindow() != root)
+        set_foreground_window( root, TRUE, TRUE );
+
+    if (!enabled) return 0;
+    if (info.hwndFocus && NtUserGetAncestor( info.hwndFocus, GA_ROOT ) == root) return 0;
+
+    NtUserSetFocus( root );
+    focus = get_focus();
+    if (InterlockedIncrement( &logged ) <= 24)
+        dprintf( 2, "[winios] ml2181 focus \xe2\x86\x92 hwnd %p (%s) was %p now %p (MADEIRA_CLICK_FOCUS=0 leaves it)\n",
+                 root, why, info.hwndFocus, focus );
+    return focus == root;
+}
+
 /* A taskbar click also brings the window to the front. Only the window's own
  * thread does that, from its event pump (not inside SetWindowPos). Returns 0
- * on another thread, 1 when the window is now foreground, -1 on failure. */
+ * on another thread, 1 when the window is now foreground, -1 on failure.
+ * ml2181: the window also gets keyboard focus when it has none (a window
+ * already in front is not activated again, so nothing else would give it). */
 int winios_drv_foreground_if_owner( HWND hwnd )
 {
     if (!hwnd || get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return 0;
-    return NtUserSetForegroundWindow( hwnd ) ? 1 : -1;
+    if (!NtUserSetForegroundWindow( hwnd )) return -1;
+    winios_click_focus( hwnd, "activate" );
+    return 1;
 }
 
 /* ============================================================ *
@@ -619,7 +672,8 @@ static __thread int winios_thread_shows_dialog;
 
 int winios_input_wake_thread(void)
 {
-    return winios_thread_shows_dialog;
+    return winios_thread_shows_dialog ||
+           (winios_has_pending_paced_input && winios_has_pending_paced_input());
 }
 
 static void winios_note_dialog_thread( HWND hwnd, const RECT *visible )
@@ -2076,6 +2130,9 @@ static UINT nulldrv_VulkanInit( UINT version, void *vulkan_handle, const struct 
     return STATUS_NOT_IMPLEMENTED;
 }
 
+extern UINT winios_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs,
+                               const struct opengl_driver_funcs **driver_funcs );
+
 static UINT nulldrv_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs )
 {
     return STATUS_NOT_IMPLEMENTED;
@@ -2200,6 +2257,7 @@ static void load_display_driver(void)
          * in app/Madeira/Winios/Winios.m and link in via Madeira.app. */
         if (winios_pCreateWindow)        winios_user_driver.pCreateWindow        = winios_pCreateWindow;
         if (winios_pDestroyWindow)       winios_user_driver.pDestroyWindow       = winios_pDestroyWindow;
+        if (!getenv( "MADEIRA_NO_GL" )) winios_user_driver.pOpenGLInit = winios_OpenGLInit;
         if (winios_pProcessEvents)       winios_user_driver.pProcessEvents       = winios_drv_process_events;
         if (winios_desktop_mode())       winios_user_driver.pSetCursor           = winios_drv_set_cursor;
         /* direct mode: inert (like winios_pSetCursor) until the app enables it */

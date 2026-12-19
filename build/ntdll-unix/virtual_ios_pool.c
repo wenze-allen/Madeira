@@ -66,12 +66,51 @@ static size_t    ios_jumbo_hold_min;
 
 static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags );
 
+/* FEX's ios_reserve_fex_arena() plan[] searches upward from 0x0200000000 (8 GB)
+ * with a 2 GB minimum entry. Because opt-in jumbo-mb runs before the arena, keep
+ * at least one 64 KB-aligned >= 2 GB hole above 8 GB free so a huge jumbo-mb on
+ * a tight 63 GB map can never starve FEX into "ml774 NO ARENA RESERVED". */
+#define IOS_JUMBO_ARENA_FLOOR 0x0200000000ull
+#define IOS_JUMBO_ARENA_MIN   0x080000000ull
+
+static void ios_jumbo_hole_consider( unsigned long long hole_lo, unsigned long long hole_hi,
+                                     unsigned long long *best, unsigned long long *best_lo,
+                                     unsigned long long *best_hi, unsigned long long *best_arena,
+                                     unsigned long long *other_arena )
+{
+    unsigned long long aligned_lo, aligned_hi, aligned_len, arena_lo, arena_len;
+
+    if (hole_hi <= hole_lo || hole_lo > ~0xffffull) return;
+    aligned_lo = (hole_lo + 0xffffull) & ~0xffffull;
+    aligned_hi = hole_hi & ~0xffffull;
+    if (aligned_hi <= aligned_lo) return;
+    aligned_len = aligned_hi - aligned_lo;
+
+    arena_lo = (aligned_lo < IOS_JUMBO_ARENA_FLOOR) ? IOS_JUMBO_ARENA_FLOOR : aligned_lo;
+    arena_len = (aligned_hi > arena_lo) ? (aligned_hi - arena_lo) : 0;
+
+    if (aligned_len > *best)
+    {
+        if (*best_arena > *other_arena) *other_arena = *best_arena;
+        *best = aligned_len;
+        *best_lo = aligned_lo;
+        *best_hi = aligned_hi;
+        *best_arena = arena_len;
+    }
+    else if (arena_len > *other_arena)
+    {
+        *other_arena = arena_len;
+    }
+}
+
 void ios_jumbo_holdback_init( void )
 {
     static int done;
+    long long jumbo_mb, keep_mb;
     unsigned long long want = 0, ceiling = 0;
-    mach_vm_address_t addr = 0, prev_end = 0, best_at = 0;
-    unsigned long long best = 0;
+    mach_vm_address_t addr = 0, prev_end = 0;
+    unsigned long long best = 0, best_lo = 0, best_hi = 0;
+    unsigned long long best_arena = 0, other_arena = 0;
     task_vm_info_data_t vmi;
     mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
     void *got;
@@ -79,8 +118,10 @@ void ios_jumbo_holdback_init( void )
     if (done) return;
     done = 1;
 
-    want = (size_t)(madeira_cfg_int( "jumbo-mb", 0 ) * 1024ll * 1024ll);   /* ml1095: madeira.cfg jumbo-mb = N */
-    if (!want) return;                       /* opt-in: absent or 0 => off */
+    jumbo_mb = madeira_cfg_int( "jumbo-mb", 0 );   /* ml1095: madeira.cfg jumbo-mb = N */
+    if (jumbo_mb <= 0) return;                     /* opt-in: absent, 0, or invalid negative => off */
+    if ((unsigned long long)jumbo_mb > ((unsigned long long)(~(size_t)0) >> 20)) return;
+    want = (unsigned long long)jumbo_mb << 20;
     if (ios_jumbo_hold_size)                 /* madeira-bcd: env.MADEIRA_RDR2_VA_HOLD's hold, from virtual_init */
     {
         dprintf( 2, "[jumbo-hold] jumbo-mb = %llu ignored: 0x%llx +%llu MB is already held (MADEIRA_RDR2_VA_HOLD)\n",
@@ -90,7 +131,9 @@ void ios_jumbo_holdback_init( void )
     }
 
     /* ml1029: the keep floor, same units. ml1095: madeira.cfg jumbo-keep-mb = N */
-    ios_jumbo_hold_keep = (size_t)(madeira_cfg_int( "jumbo-keep-mb", 0 ) * 1024ll * 1024ll);
+    keep_mb = madeira_cfg_int( "jumbo-keep-mb", 0 );
+    if (keep_mb > 0 && (unsigned long long)keep_mb <= ((unsigned long long)(~(size_t)0) >> 20))
+        ios_jumbo_hold_keep = (size_t)((unsigned long long)keep_mb << 20);
     if (ios_jumbo_hold_keep)
         dprintf( 2, "[jumbo-hold] ml1029 keep floor from jumbo-keep-mb: "
                     "%llu MB (the rest of the holdback may be carved off the top)\n",
@@ -100,7 +143,7 @@ void ios_jumbo_holdback_init( void )
         ceiling = (unsigned long long)vmi.max_address;
     if (!ceiling) ceiling = 0x1000000000ull;
 
-    /* largest free hole below the ceiling */
+    /* largest 64 KB-aligned free hole below the ceiling */
     while (addr < ceiling)
     {
         mach_vm_size_t size = 0;
@@ -112,23 +155,19 @@ void ios_jumbo_holdback_init( void )
                                     (vm_region_recurse_info_t)&info, &c2 ) != KERN_SUCCESS)
             break;
         if (addr >= ceiling) break;
-        if (addr > prev_end && (unsigned long long)(addr - prev_end) > best)
-        {
-            best = (unsigned long long)(addr - prev_end);
-            best_at = prev_end;
-        }
+        if (addr > prev_end)
+            ios_jumbo_hole_consider( (unsigned long long)prev_end, (unsigned long long)addr,
+                                     &best, &best_lo, &best_hi, &best_arena, &other_arena );
+        if (size == 0 || addr > ceiling - size) { prev_end = ceiling; break; }
         prev_end = addr + size;
         addr = prev_end;
     }
-    if (prev_end < ceiling && (unsigned long long)(ceiling - prev_end) > best)
-    {
-        best = (unsigned long long)(ceiling - prev_end);
-        best_at = prev_end;
-    }
+    if (prev_end < ceiling)
+        ios_jumbo_hole_consider( (unsigned long long)prev_end, ceiling,
+                                 &best, &best_lo, &best_hi, &best_arena, &other_arena );
 
     dprintf( 2, "[jumbo-hold] ml996 want=%llu MB; largest free hole 0x%llx +%llu MB "
-             "(ceiling 0x%llx)\n", want >> 20, (unsigned long long)best_at, best >> 20,
-             ceiling );
+             "(ceiling 0x%llx)\n", want >> 20, best_lo, best >> 20, ceiling );
     if (best < want)
     {
         dprintf( 2, "[jumbo-hold] ml996 NOT holding: the largest hole is smaller than the "
@@ -136,17 +175,30 @@ void ios_jumbo_holdback_init( void )
         return;
     }
 
-    /* place at the TOP of the hole: Wine's furniture and the PEB band grow from
-     * the bottom, so leaving the bottom free is what keeps them out of here. */
+    /* place at the TOP of the 64 KB-aligned sub-range [best_lo, best_hi): Wine's
+     * furniture and the PEB band grow from the bottom, and because best_hi and
+     * want are 64 KB-aligned with best_hi - best_lo >= want, [base, base + want)
+     * is guaranteed 64 KB-aligned and strictly inside the free hole. */
     {
-        uintptr_t base = (uintptr_t)(best_at + (best - want));
-        base &= ~(uintptr_t)0xffff;          /* 64K granule */
-        got = anon_mmap_tryfixed( (void *)base, (size_t)want, PROT_NONE, MAP_NORESERVE );
+        unsigned long long base = best_hi - want;
+        unsigned long long rem_lo = (best_lo < IOS_JUMBO_ARENA_FLOOR) ? IOS_JUMBO_ARENA_FLOOR : best_lo;
+        unsigned long long rem_arena = (base > rem_lo) ? (base - rem_lo) : 0;
+        unsigned long long arena_headroom = (rem_arena > other_arena) ? rem_arena : other_arena;
+
+        if (arena_headroom < IOS_JUMBO_ARENA_MIN)
+        {
+            dprintf( 2, "[jumbo-hold] ml996 NOT holding: %llu MB would leave at most %llu MB "
+                     "above 0x%llx for FEX's arena (need >= %llu MB)\n",
+                     want >> 20, arena_headroom >> 20, IOS_JUMBO_ARENA_FLOOR,
+                     IOS_JUMBO_ARENA_MIN >> 20 );
+            return;
+        }
+        got = anon_mmap_tryfixed( (void *)(uintptr_t)base, (size_t)want, PROT_NONE, MAP_NORESERVE );
         if (got == MAP_FAILED)
         {
             dprintf( 2, "[jumbo-hold] ml996 reserve of 0x%llx +%llu MB FAILED errno=%d -- not "
                      "overwriting anything; the guest reservation will fail as before\n",
-                     (unsigned long long)base, want >> 20, errno );
+                     base, want >> 20, errno );
             return;
         }
         ios_jumbo_hold_base = (uintptr_t)got;
@@ -1268,6 +1320,72 @@ static size_t ios_pool_low_image_range( size_t alloc_size )
 /* Failure-only, bounded bookkeeping snapshot. A grace-expired size fit is
  * not a promise of executable/owner-safe reuse; the normal allocator still
  * performs all of those checks. Never touch mappings or FEX/guest payloads. */
+/* ml1435: name the pool's biggest image consumers.
+ *
+ * When the pool exhausts, [pool-capacity] says how much is free and
+ * [jit-pool] EXHAUSTED says which load just failed -- but nothing says what
+ * consumed the pool, which is the question that actually decides the fix.
+ * The per-image copy line is ERR(...)-level, so WINEDEBUG=-all (the shipping
+ * setting) filters it and a post-mortem log cannot answer it.
+ *
+ * Cumulative bytes per module is the right measure here: image pool copies are
+ * not returned while the process lives, so "who copied the most" is "who owns
+ * the pool". Diagnosis only -- nothing below affects allocation. */
+#define IOS_POOL_IMG_TOP 8
+static struct { char name[64]; size_t bytes; } ios_pool_img_top[IOS_POOL_IMG_TOP];
+static unsigned ios_pool_img_top_n;
+static pthread_mutex_t ios_pool_img_top_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void ios_pool_img_reset( unsigned slot, const char *name )
+{
+    snprintf( ios_pool_img_top[slot].name, sizeof ios_pool_img_top[slot].name, "%s", name );
+    ios_pool_img_top[slot].bytes = 0;
+}
+
+static void ios_pool_img_note( const char *name, size_t bytes )
+{
+    unsigned i, slot = IOS_POOL_IMG_TOP;
+
+    if (!name || !*name || !bytes) return;
+    pthread_mutex_lock( &ios_pool_img_top_lock );
+    for (i = 0; i < ios_pool_img_top_n; i++)
+        if (!strcmp( ios_pool_img_top[i].name, name )) { slot = i; break; }
+    if (slot == IOS_POOL_IMG_TOP)
+    {
+        if (ios_pool_img_top_n < IOS_POOL_IMG_TOP) slot = ios_pool_img_top_n++;
+        else
+        {
+            /* keep the eight largest; drop the smallest to make room */
+            unsigned smallest = 0;
+            for (i = 1; i < IOS_POOL_IMG_TOP; i++)
+                if (ios_pool_img_top[i].bytes < ios_pool_img_top[smallest].bytes) smallest = i;
+            if (bytes <= ios_pool_img_top[smallest].bytes)
+            {
+                pthread_mutex_unlock( &ios_pool_img_top_lock );
+                return;
+            }
+            slot = smallest;
+        }
+        ios_pool_img_reset( slot, name );
+    }
+    ios_pool_img_top[slot].bytes += bytes;
+    pthread_mutex_unlock( &ios_pool_img_top_lock );
+}
+
+static void ios_pool_img_dump( void )
+{
+    unsigned i;
+
+    pthread_mutex_lock( &ios_pool_img_top_lock );
+    dprintf( 2, "[pool-img-top] %u module(s) accounted; cumulative pool bytes copied:\n",
+             ios_pool_img_top_n );
+    for (i = 0; i < ios_pool_img_top_n; i++)
+        dprintf( 2, "[pool-img-top]   %7.1f MiB  %s\n",
+                 (double)ios_pool_img_top[i].bytes / (double)(1024 * 1024),
+                 ios_pool_img_top[i].name );
+    pthread_mutex_unlock( &ios_pool_img_top_lock );
+}
+
 static void ios_pool_failure_census( size_t want )
 {
     static size_t requests[8];

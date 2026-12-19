@@ -710,6 +710,9 @@ final class LibraryModel: ObservableObject {
         if publicationLog.count > 32 { publicationLog.removeFirst(publicationLog.count - 32) }
     }
     @Published var current: UUID?
+    /// The session's JIT pool ran out and was checked (JITPoolAuto); the game whose config got the lines.
+    private var poolAutoChecked = false
+    private var poolAutoTitle: String?
     @Published var activeEntry: LibraryEntry?
     @Published var menu = false
     @Published var performance = false
@@ -1234,13 +1237,15 @@ final class LibraryModel: ObservableObject {
         closing = false; gameStoppedAt = nil; dockSession = dock != nil
         LibraryController.shared.configure(enabled: enabled, ownsInput: false)
         Self.sessionsThisRun += 1
-        launchPresent = madeira_get_present_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
+        launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
         preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
         displayMode = entry.displayMode
         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+        poolAutoChecked = false; poolAutoTitle = nil
+        _ = madeira_take_pool_exhaustion()
         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
         LogStore.shared.setDisplayActive(entry.liveLogs)
         fpsMode = entry.fpsMode; sessionMessage = "Starting…"
@@ -1262,8 +1267,14 @@ final class LibraryModel: ObservableObject {
             if ControlPresetsModel.enabled {
                 controls.layoutID = ControlPresetsModel.shared.store.resolvedID(entry.controlLayout)
             }
+        } else if entry.touchControls, let id = entry.controlLayout,
+                  ControlPresetsModel.enabled, ControlPresetStore.isBuiltIn(id) {
+            ControlPresetsModel.shared.load(id, screen: ControlPresetsModel.currentScreen(), reason: "library-layout")
         }
         controls.visible = entry.touchControls
+        if controls.visible {
+            ControlPresetsModel.shared.populateXboxIfEmpty(reason: "library-touch-enabled")
+        }
         controls.sizeScale = min(max(entry.controlSize ?? 1, 0.5), 2)
         controllerBinds = GamepadInput.keyboardMouseAvailable ? (entry.controllerBinds ?? [:]) : [:]
         padMouseVertical = GamepadInput.keyboardMouseAvailable ? (entry.padMouseVertical ?? 1) : 1
@@ -1280,16 +1291,24 @@ final class LibraryModel: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
     }
     private func poll() {
+        // The JIT pool ran out: a library game gets the bigger-pool lines for its next start.
+        if !poolAutoChecked, madeira_take_pool_exhaustion() != 0 {
+            poolAutoChecked = true
+            if let entry = activeEntry, entry.desktop != true, entries.contains(where: { $0.id == entry.id }),
+               JITPoolAuto.apply(windowsPath: entry.windowsPath, title: entry.title) {
+                poolAutoTitle = entry.title
+            }
+        }
         let dockStart = DockStartScreen.shared
         if dockStart.active {
             // A Dock start: the desktop's own frames (explorer, the host's console window)
             // do not end this starting screen; the game's window does (DockStartScreen).
-            dockStart.poll(self, rendered: madeira_get_present_count() >= launchPresent + 3)
+            dockStart.poll(self, rendered: madeira_frame_count() >= launchPresent + 3)
         }
         if dockStart.holding {
             if launching && !launchSlow && Date().timeIntervalSince(launchStarted) > 30 { launchSlow = true }
         } else if launching {
-            if madeira_get_present_count() >= launchPresent + 3 {
+            if madeira_frame_count() >= launchPresent + 3 {
                 showGameView(reason: "present")
             } else if winios_surface_present_count() > launchSurface {
                 showGameView(reason: "surface")
@@ -1301,7 +1320,7 @@ final class LibraryModel: ObservableObject {
         } else if sawProcess && wineserver_is_running() == 0 { finish(); return }
         if closing { closeOnceStopped() }
         // The first frame gives Aspect and Fill height the drawable's shape.
-        if current != nil, !laidOutAfterFirstPresent, madeira_get_present_count() != MetalBackedView.presentCountAtLaunch {
+        if current != nil, !laidOutAfterFirstPresent, madeira_frame_count() != MetalBackedView.presentCountAtLaunch {
             laidOutAfterFirstPresent = true
             MetalBackedView.refreshDisplayMode(reason: "first-present")
         }
@@ -1439,7 +1458,9 @@ final class LibraryModel: ObservableObject {
         }
     }
     private func finish() {
-        if sawProcess, let report = exitReport() { error = report }
+        if let title = poolAutoTitle { error = JITPoolAuto.message(title) }
+        else if sawProcess, let report = exitReport() { error = report }
+        poolAutoTitle = nil
         timer?.invalidate(); timer = nil
         saveCurrentProfile()
         controllerMode = nil
@@ -4841,7 +4862,14 @@ struct LibraryHUD: View {
             VStack(alignment: .leading, spacing: 18) {
                 HStack { Label("Session", systemImage: "gamecontroller.fill").font(.title2.bold()); Spacer(); Button("Done") { model.menu = false }.buttonStyle(.bordered) }
                 // The controls come first, the easiest to reach; the overlay settings last.
-                Toggle("Touch controls", isOn: $controls.visible)
+                Toggle("Touch controls", isOn: Binding(
+                    get: { controls.visible },
+                    set: { on in
+                        controls.visible = on
+                        if on { ControlPresetsModel.shared.populateXboxIfEmpty(reason: "session-touch-enabled") }
+                        model.saveCurrentProfile()
+                    }
+                ))
                 // The named layouts (Xbox controller, custom ones) live here in a session: this
                 // menu replaces the overlay's top bar, where the same menu sits outside the library.
                 if controls.visible && ControlPresetsModel.enabled {
@@ -4989,13 +5017,13 @@ struct LibraryMetrics: View {
             .font(.caption.monospacedDigit().weight(.medium)).padding(.horizontal, 12).padding(.vertical, 8)
             .background(.black.opacity(0.8), in: Capsule()).foregroundStyle(.white)
             .onAppear {
-                lastCount = madeira_get_present_count(); lastTime = Date(); UIDevice.current.isBatteryMonitoringEnabled = true
+                lastCount = madeira_frame_count(); lastTime = Date(); UIDevice.current.isBatteryMonitoringEnabled = true
                 applyGPUMeter()
             }
             .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_meter_enable(0) }
             .onChange(of: model.overlayFields) { _, _ in applyGPUMeter() }
             .onReceive(ticks) { now in
-                let count = madeira_get_present_count(); let dt = now.timeIntervalSince(lastTime)
+                let count = madeira_frame_count(); let dt = now.timeIntervalSince(lastTime)
                 let frames = count >= lastCount ? count - lastCount : 0
                 fps = Double(frames) / max(0.001, dt); lastCount = count; lastTime = now
                 var info = task_vm_info_data_t(); var size = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)

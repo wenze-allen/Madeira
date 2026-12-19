@@ -272,6 +272,13 @@ model_lib = function(lib, 'final class LibraryModel: ObservableObject {')
 begin = function(model_lib, 'func begin(_ entry: LibraryEntry')
 assert 'store.resolvedID(entry.controlLayout)' in begin and 'savedLayout = controls.layoutID' in begin
 assert begin.index('if let profile = entry.controls') < begin.index('resolvedID'), "the layout follows the game's own controls only"
+assert begin.index('controls.visible = entry.touchControls') < begin.index('populateXboxIfEmpty(reason: "library-touch-enabled")'), \
+    'enabling touch controls in a library game populates the Xbox layout when empty'
+assert 'populateXboxIfEmpty(reason: "session-touch-enabled")' in menu[menu.index('Toggle("Touch controls"'):row], \
+    'toggling touch controls on in the Session menu populates the Xbox layout when empty'
+pop = function(presets, '@discardableResult func populateXboxIfEmpty(')
+assert 'guard Self.enabled, Self.touchPad else { return false }' in pop and 'shouldPopulateXboxOnEnable(' in pop, \
+    'populateXboxIfEmpty respects switches and preserves non-empty or custom layouts'
 assert 'entry.controlLayout = controls.layoutID' in function(model_lib, 'func saveCurrentProfile()')
 fin = function(model_lib, 'private func finish()')
 assert fin.index('saveCurrentProfile()') < fin.index('controls.layoutID = savedLayout'), 'the session restores the shared layout after saving'

@@ -176,6 +176,14 @@ extern void winios_note_game_metal_hwnd(void *hwnd);
 // ([swap-win] lines, Winios.m / driver_ios.c).
 extern void winios_note_swapchain_hwnd(void *hwnd);
 
+CAMetalLayer *madeira_display_layer_for_hwnd(void *hwnd) {
+    winios_note_swapchain_hwnd(hwnd);
+    if (madeira_desktop_mode()) return winios_metal_layer_for_hwnd(hwnd);
+    CAMetalLayer *layer = madeira_display_layer();
+    if (layer) winios_note_game_metal_hwnd(hwnd);
+    return layer;
+}
+
 static macdrv_metal_device my_create_metal_device(void) {
     // DXMT also has a separate code path that creates its own MTLDevice;
     // this is only called by a Wine-flavoured API we don't hit. Return a
