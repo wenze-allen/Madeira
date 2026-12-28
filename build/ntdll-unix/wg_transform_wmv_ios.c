@@ -824,7 +824,7 @@ static NTSTATUS wmv_read_data( wg_transform_t handle, struct wg_sample *sample, 
 {
     struct wmv_transform *transform = get_wmv_transform( handle );
     struct wmv_picture *picture;
-    struct mav_vplanes planes;
+    struct mav_vplanes planes = { 0 };
     struct wmv_geometry g;
     BOOL preserve = FALSE;
     INT64 pts, duration;

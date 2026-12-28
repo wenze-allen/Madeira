@@ -613,7 +613,7 @@ static NTSTATUS avc_video_read( struct avc_transform *t, struct wg_sample *sampl
 {
     MFVIDEOFORMAT *out = (MFVIDEOFORMAT *)t->out_format;
     struct avc_picture *pic;
-    struct mav_vplanes planes;
+    struct mav_vplanes planes = { 0 };
     enum avc_pix pix = avc_pix_of( out );
     UINT32 width = out->videoInfo.dwWidth, height = out->videoInfo.dwHeight, stride, need;
 

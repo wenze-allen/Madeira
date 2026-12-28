@@ -59,7 +59,9 @@
  *
  *   - STREAMS.  An MP3/WAV file exposes its first audio stream.  An MP4
  *     (and, soft-video, an ASF / MPEG file) exposes its first video stream
- *     and its first audio stream, in container order.  An MP4 whose video cannot be decoded is refused outright; one
+ *     and its first audio stream, in container order.  An AVI (wg-avi) does the
+ *     same: MPEG-4 (DivX / Xvid), Indeo 3/4/5, Cinepak, MS RLE and MS Video 1
+ *     are taken from an AVI only, as are the two ADPCMs.  An MP4 whose video cannot be decoded is refused outright; one
  *     whose audio cannot be decoded exposes the video alone (logged).
  *
  *   - one demuxer, several consumers.  wg_parser.c runs a GStreamer thread
@@ -93,6 +95,13 @@
  *     samples (KiriKiri's movie plugin, into the WMV / WMA decoder DMOs) gets
  *     an ASF's Windows Media streams as the demuxer's packets
  *     (mav_enable_compressed); its other streams are decoded as usual.
+ *
+ *   - RGB pictures (wg-avi).  Cinepak, MS RLE and MS Video 1 decode to RGB or
+ *     to a palette, and are converted to the output format from that, so a
+ *     consumer that asks for RGB loses nothing to 4:2:0.  Their stream still
+ *     reports NV12: a native RGB format would be offered first and top-down,
+ *     and DirectShow programs expect their RGB bottom-up, as quartz offers it
+ *     after a YUV native format.
  *
  *   - seek is accurate: the demuxer seeks at or before the target (to a video
  *     keyframe when there is video), decoders are flushed, and decoded output
@@ -191,7 +200,8 @@ enum mav_codec_kind
     MAV_CODEC_H264 = 4,
     MAV_CODEC_HEVC = 5,
     MAV_CODEC_WMA = 6,          /* soft-video: WMA 1/2/Pro/Lossless on libavcodec */
-    MAV_CODEC_SOFT_VIDEO = 7,   /* soft-video: WMV/VC-1/MS-MPEG4/MPEG-1/2 on libavcodec */
+    MAV_CODEC_SOFT_VIDEO = 7,   /* soft-video: WMV/VC-1/MS-MPEG4/MPEG-1/2, and wg-avi's, on libavcodec */
+    MAV_CODEC_ADPCM = 8,        /* wg-avi: IMA / Microsoft ADPCM on libavcodec */
 };
 
 /* Which Windows Media video a MAV_CODEC_SOFT_VIDEO stream is (wg_format's WMV
@@ -381,6 +391,18 @@ static int mav_soft_video_on(void)
     return !(v && v[0] == '0' && !v[1]);
 }
 
+/* wg-avi: AVI files, the usual container of a visual novel's movies before WMV
+ * (Leaf's Tasogare stops at an Indeo 5 opening movie it cannot play).  Upstream's
+ * GStreamer plays them; here quartz's AVI splitter is refused (it hands compressed
+ * samples to decoder filters this port has not) and the decoding splitter plays
+ * the file.  MADEIRA_WG_AVI=0 refuses AVI files, as before; so does
+ * MADEIRA_WG_SOFT_VIDEO=0, since all their video is decoded in software. */
+static int mav_avi_on(void)
+{
+    const char *v = getenv( "MADEIRA_WG_AVI" );
+    return mav_soft_video_on() && !(v && v[0] == '0' && !v[1]);
+}
+
 static void mav_allow_video_ahead( int allowed )
 {
     mav_video_ahead = !!allowed;
@@ -551,7 +573,8 @@ struct mav_parser
     AVPacket *read_pkt;
     int is_mov;
     int is_asf;
-    int video_container;        /* mov, or (soft-video) asf / mpeg / mpegvideo */
+    int is_avi;
+    int video_container;        /* mov, or (soft-video) asf / mpeg / mpegvideo / avi */
     int64_t seek_preroll;       /* 100 ns: seek this much earlier, then trim (no keyframe index) */
     int ready;                  /* connected and streams exposed */
     int demux_eof;
@@ -1002,7 +1025,7 @@ static size_t mav_video_layout( enum mav_pixel_format fmt, uint32_t w, uint32_t 
 /* The codecs this port accepts, and what they decode to natively.  PCM keeps
  * its own sample format (a WAVE parser must hand it on unchanged); MPEG audio
  * is reported as S16, which is what every DirectShow audio renderer takes. */
-static int mav_classify_audio( enum AVCodecID id, enum mav_codec_kind *kind, uint32_t *layer,
+static int mav_classify_audio( enum AVCodecID id, int is_avi, enum mav_codec_kind *kind, uint32_t *layer,
                                enum mav_sample_format *native )
 {
     *layer = 0;
@@ -1031,6 +1054,13 @@ static int mav_classify_audio( enum AVCodecID id, enum mav_codec_kind *kind, uin
         /* decoded by the platform backend, to float */
         *kind = MAV_CODEC_AAC;
         *native = MAV_FMT_F32;
+        return 1;
+    case AV_CODEC_ID_ADPCM_IMA_WAV:
+    case AV_CODEC_ID_ADPCM_MS:
+        /* wg-avi: an AVI's sound; a .wav file of them is refused as before */
+        if (!is_avi) return 0;
+        *kind = MAV_CODEC_ADPCM;
+        *native = MAV_FMT_S16;
         return 1;
     default: return 0;
     }
@@ -1136,7 +1166,7 @@ static int mav_open_audio( struct mav_parser *p, struct mav_stream *s, AVStream 
     const AVCodecParameters *par = st->codecpar;
     const AVCodec *codec;
 
-    if (!mav_classify_audio( par->codec_id, &s->info.kind, &s->info.layer, &s->info.native.fmt ))
+    if (!mav_classify_audio( par->codec_id, p->is_avi, &s->info.kind, &s->info.layer, &s->info.native.fmt ))
     {
         snprintf( why, why_size, "no decoder for it in this port" );
         return MAV_E_UNSUPPORTED;
@@ -1251,13 +1281,39 @@ struct mav_soft_dec
     AVCodecContext *ctx;
     AVPacket *pkt;
     AVFrame *frame;
+    /* ---- wg-avi ---- */
+    const AVPacket *src;        /* set by the core around decode(): the demuxer's packet */
+    int has_palette;            /* an 8-bit (or less) AVI stream with its palette in the header */
+    int send_palette;           /* the next packet carries it: the first one, and the first after a seek */
+    uint8_t palette[AVPALETTE_SIZE];
 };
 
 struct mav_soft_pic
 {
     AVFrame *frame;
-    uint8_t *uv;                /* the interleaved CbCr plane map() builds */
+    uint8_t *uv;                /* the interleaved CbCr plane map() builds, or (wg-avi) the B G R x picture */
 };
+
+/* wg-avi: a palette sits in the BITMAPINFOHEADER's extra bytes.  libavformat attaches it to the
+ * first packet of the file only, which the stream analysis has used up by the time of a seek
+ * (every graph seeks to 0 first), so the decoder keeps it and attaches it itself. */
+static void mav_soft_init_palette( struct mav_soft_dec *d, const AVCodecParameters *par )
+{
+    int bits = par->bits_per_coded_sample, i, n;
+    const uint8_t *src;
+
+    if (par->codec_id != AV_CODEC_ID_CINEPAK && par->codec_id != AV_CODEC_ID_MSRLE
+        && par->codec_id != AV_CODEC_ID_MSVIDEO1) return;
+    if (bits < 1 || bits > 8 || !par->extradata || par->extradata_size < 4) return;
+    n = (1 << bits) < par->extradata_size / 4 ? 1 << bits : par->extradata_size / 4;
+    src = par->extradata + par->extradata_size - n * 4;   /* as avidec.c finds it */
+    for (i = 0; i < n; i++)
+    {
+        uint32_t color = 0xff000000u | src[4 * i] | src[4 * i + 1] << 8 | src[4 * i + 2] << 16;
+        memcpy( d->palette + 4 * i, &color, 4 );
+    }
+    d->has_palette = d->send_palette = 1;
+}
 
 /* Hands every finished picture to `emit`; returns how many there were. */
 static unsigned int mav_soft_emit_ready( struct mav_soft_dec *d, mav_vframe_emit emit, void *ctx )
@@ -1287,6 +1343,7 @@ static int mav_soft_decode( void *dec, const uint8_t *data, uint32_t size, int64
                             int keyframe, mav_vframe_emit emit, void *ctx )
 {
     struct mav_soft_dec *d = dec;
+    AVPacketSideData palette;
     int err;
 
     /* an empty packet would put the decoder into end-of-stream mode */
@@ -1298,12 +1355,36 @@ static int mav_soft_decode( void *dec, const uint8_t *data, uint32_t size, int64
     d->pkt->dts = AV_NOPTS_VALUE;   /* the core passes presentation times only */
     d->pkt->duration = duration != INT64_MIN ? duration : 0;
     d->pkt->flags = keyframe ? AV_PKT_FLAG_KEY : 0;
+    if (d->src)
+    {
+        /* wg-avi: an AVI only has decode times (libavformat works the others out where it
+         * can), and palettes, which come as side data; send_packet copies that too */
+        const uint8_t *changed = av_packet_get_side_data( d->src, AV_PKT_DATA_PALETTE, NULL );
+
+        d->pkt->dts = d->src->dts;
+        if (d->has_palette && d->send_palette && !changed)
+        {
+            palette.type = AV_PKT_DATA_PALETTE;
+            palette.data = d->palette;
+            palette.size = sizeof(d->palette);
+            d->pkt->side_data = &palette;
+            d->pkt->side_data_elems = 1;
+        }
+        else
+        {
+            d->pkt->side_data = d->src->side_data;
+            d->pkt->side_data_elems = d->src->side_data_elems;
+        }
+        d->send_palette = 0;
+    }
     /* EAGAIN: the decoder is full; take its pictures, then send again (a
      * full decoder that gives none would loop, so that ends the attempt) */
     while ((err = avcodec_send_packet( d->ctx, d->pkt )) == AVERROR(EAGAIN))
         if (!mav_soft_emit_ready( d, emit, ctx )) break;
     d->pkt->data = NULL;
     d->pkt->size = 0;
+    d->pkt->side_data = NULL;   /* borrowed */
+    d->pkt->side_data_elems = 0;
     mav_soft_emit_ready( d, emit, ctx );
     return err < 0 && err != AVERROR(EAGAIN) && err != AVERROR_EOF ? err : 0;
 }
@@ -1329,13 +1410,76 @@ static void *mav_soft_open( int codec, const uint8_t *extradata, uint32_t extrad
     return NULL;
 }
 
-/* 4:2:0 planar (and 4:2:2, every other chroma row) to the NV12 planes the
- * core converts from.  Other layouts are refused (the picture is dropped). */
+/* wg-avi: the RGB and palette layouts of Cinepak, MS RLE and MS Video 1, to B G R x rows.
+ * Returns -1 for any other layout. */
+static int mav_soft_map_rgb( struct mav_soft_pic *pic, struct mav_vplanes *planes )
+{
+    const AVFrame *f = pic->frame;
+    uint32_t w = f->width, h = f->height, x, y;
+    uint8_t *rows;
+
+    switch (f->format)
+    {
+    case AV_PIX_FMT_PAL8:
+        if (!f->data[1]) return -1;
+        break;
+    case AV_PIX_FMT_RGB24:
+    case AV_PIX_FMT_BGR24:
+    case AV_PIX_FMT_RGB555LE:
+    case AV_PIX_FMT_MONOWHITE:
+        break;
+    default:
+        return -1;
+    }
+    if (!pic->uv && !(pic->uv = malloc( (size_t)w * 4 * h ))) return -1;
+    rows = pic->uv;
+    for (y = 0; y < h; y++)
+    {
+        const uint8_t *src = f->data[0] + (size_t)f->linesize[0] * y;
+        uint8_t *dst = rows + (size_t)w * 4 * y;
+
+        for (x = 0; x < w; x++, dst += 4)
+        {
+            uint32_t color;
+
+            switch (f->format)
+            {
+            case AV_PIX_FMT_PAL8:
+                memcpy( &color, f->data[1] + 4 * src[x], 4 );   /* native-endian A R G B */
+                dst[0] = (uint8_t)color; dst[1] = (uint8_t)(color >> 8); dst[2] = (uint8_t)(color >> 16);
+                break;
+            case AV_PIX_FMT_RGB24:
+                dst[0] = src[3 * x + 2]; dst[1] = src[3 * x + 1]; dst[2] = src[3 * x];
+                break;
+            case AV_PIX_FMT_BGR24:
+                dst[0] = src[3 * x]; dst[1] = src[3 * x + 1]; dst[2] = src[3 * x + 2];
+                break;
+            case AV_PIX_FMT_RGB555LE:
+                color = src[2 * x] | src[2 * x + 1] << 8;
+                dst[0] = (uint8_t)((color & 31) << 3 | (color & 31) >> 2);
+                dst[1] = (uint8_t)((color >> 5 & 31) << 3 | (color >> 5 & 31) >> 2);
+                dst[2] = (uint8_t)((color >> 10 & 31) << 3 | (color >> 10 & 31) >> 2);
+                break;
+            default:   /* MONOWHITE: a set bit is black */
+                dst[0] = dst[1] = dst[2] = src[x / 8] >> (7 - x % 8) & 1 ? 0 : 0xff;
+                break;
+            }
+            dst[3] = 0xff;
+        }
+    }
+    planes->bgrx = rows;
+    planes->bgrx_stride = w * 4;
+    return 0;
+}
+
+/* 4:2:0 planar (4:2:2: every other chroma row; 4:1:0, Indeo's: each chroma sample twice
+ * both ways) to the NV12 planes the core converts from, or RGB to its rows.  Other layouts
+ * are refused (the picture is dropped). */
 static int mav_soft_map( void *frame, struct mav_vplanes *planes )
 {
     struct mav_soft_pic *pic = frame;
     const AVFrame *f = pic->frame;
-    uint32_t cw = (f->width + 1) / 2, ch = (f->height + 1) / 2, x, y, step;
+    uint32_t cw = (f->width + 1) / 2, ch = (f->height + 1) / 2, x, y, step, half = 0;
 
     if (f->width <= 0 || f->height <= 0 || f->linesize[0] <= 0) return -1;
     planes->y = f->data[0];
@@ -1360,20 +1504,23 @@ static int mav_soft_map( void *frame, struct mav_vplanes *planes )
     case AV_PIX_FMT_YUVJ422P:
         step = 2;
         break;
+    case AV_PIX_FMT_YUV410P:
+        step = half = 1;
+        break;
     default:
-        return -1;
+        return mav_soft_map_rgb( pic, planes );
     }
     if (f->linesize[1] <= 0 || f->linesize[2] <= 0) return -1;
     if (!pic->uv && !(pic->uv = malloc( (size_t)cw * 2 * ch ))) return -1;
     for (y = 0; y < ch; y++)
     {
-        const uint8_t *u = f->data[1] + (size_t)f->linesize[1] * y * step;
-        const uint8_t *v = f->data[2] + (size_t)f->linesize[2] * y * step;
+        const uint8_t *u = f->data[1] + (size_t)f->linesize[1] * (y >> half) * step;
+        const uint8_t *v = f->data[2] + (size_t)f->linesize[2] * (y >> half) * step;
         uint8_t *dst = pic->uv + (size_t)cw * 2 * y;
         for (x = 0; x < cw; x++)
         {
-            dst[2 * x] = u[x];
-            dst[2 * x + 1] = v[x];
+            dst[2 * x] = u[x >> half];
+            dst[2 * x + 1] = v[x >> half];
         }
     }
     planes->uv = pic->uv;
@@ -1400,6 +1547,7 @@ static void mav_soft_flush( void *dec )
 {
     struct mav_soft_dec *d = dec;
     avcodec_flush_buffers( d->ctx );
+    d->send_palette = d->has_palette;
 }
 
 static void mav_soft_close( void *dec )
@@ -1441,6 +1589,7 @@ static struct mav_soft_dec *mav_soft_new( const AVCodecParameters *par, AVRation
         return NULL;
     }
     d->ctx->opaque = marker;
+    mav_soft_init_palette( d, par );
     if (avcodec_parameters_to_context( d->ctx, par ) < 0)
     {
         mav_soft_close( d );
@@ -1491,7 +1640,6 @@ static int mav_open_video( struct mav_parser *p, struct mav_stream *s, AVStream 
     AVRational fps = st->avg_frame_rate;
     int codec = 0, status;
 
-    (void)p;
     switch (par->codec_id)
     {
     case AV_CODEC_ID_H264: codec = MAV_BACKEND_H264; s->info.kind = MAV_CODEC_H264; break;
@@ -1512,6 +1660,21 @@ static int mav_open_video( struct mav_parser *p, struct mav_stream *s, AVStream 
         }
         s->info.kind = MAV_CODEC_SOFT_VIDEO;
         s->info.wmv = mav_wmv_format_of( par );
+        break;
+    case AV_CODEC_ID_CINEPAK:
+    case AV_CODEC_ID_MSRLE:
+    case AV_CODEC_ID_MSVIDEO1:
+    case AV_CODEC_ID_MPEG4:
+    case AV_CODEC_ID_INDEO3:
+    case AV_CODEC_ID_INDEO4:
+    case AV_CODEC_ID_INDEO5:
+        /* wg-avi: other containers (MPEG-4 in an .mp4) are refused as before */
+        if (!p->is_avi)
+        {
+            snprintf( why, why_size, "no decoder for it in this port outside an AVI" );
+            return MAV_E_UNSUPPORTED;
+        }
+        s->info.kind = MAV_CODEC_SOFT_VIDEO;
         break;
     default:
         snprintf( why, why_size, "no decoder for it in this port" );
@@ -1595,6 +1758,9 @@ static int mav_connect_locked( struct mav_parser *p )
     /* soft-video off: only the demuxers this core had before compete, so
      * detection is exactly as it was (freed with the context) */
     if (!mav_soft_video_on() && !(p->fmt->format_whitelist = av_strdup( "mp3,wav,mov" ))) return MAV_E_NOMEM;
+    /* likewise without AVI (MADEIRA_WG_AVI=0) */
+    if (mav_soft_video_on() && !mav_avi_on()
+        && !(p->fmt->format_whitelist = av_strdup( "mp3,wav,mov,asf,mpeg,mpegvideo" ))) return MAV_E_NOMEM;
 
     if ((err = avformat_open_input( &p->fmt, NULL, NULL, NULL )) < 0)
     {
@@ -1628,7 +1794,8 @@ static int mav_connect_locked( struct mav_parser *p )
     is_mp3 = !strcmp( name, "mp3" );
     p->is_mov = !strcmp( name, MAV_MOV_NAME );
     /* soft-video containers (see mav_soft_video_on) */
-    is_soft = !strcmp( name, "asf" ) || !strcmp( name, "mpeg" ) || !strcmp( name, "mpegvideo" );
+    p->is_avi = !strcmp( name, "avi" );
+    is_soft = !strcmp( name, "asf" ) || !strcmp( name, "mpeg" ) || !strcmp( name, "mpegvideo" ) || p->is_avi;
     p->is_asf = !strcmp( name, "asf" );
     p->video_container = p->is_mov || is_soft;
     /* An MPEG program stream / raw MPEG video has no keyframe index: its
@@ -1723,6 +1890,10 @@ static int mav_connect_locked( struct mav_parser *p )
             mav_stream_free( s );
             return status;
         }
+        /* wg-avi: an AVI's index is in decode order.  With B-frames a keyframe decodes before the
+         * time it is shown at, so the seek starts that much earlier and trims. */
+        if (p->is_avi && st == vst && st->codecpar->video_delay > 0)
+            p->seek_preroll = (st->codecpar->video_delay + 1) * s->frame_duration;
         p->streams[p->stream_count++] = s;
     }
     if (!p->stream_count) return mav_refuse( p, MAV_E_UNSUPPORTED, "no decodable stream" );
@@ -2490,6 +2661,97 @@ static void mav_yuv_coefs( int bt709, int full, struct mav_yuv_coefs *c )
     c->yoff = full ? 0 : 16;
 }
 
+static void mav_convert_picture( const struct mav_video_output *vout, int bt709, const struct mav_vplanes *src,
+                                 uint8_t *dst, const struct mav_layout *l );
+
+/* wg-avi: the same for a picture of B G R x rows.  RGB formats are copied; for a YUV format
+ * the picture is made 4:2:0 first (each chroma sample is its 2x2 block's average). */
+static void mav_convert_rgb_picture( const struct mav_video_output *vout, int bt709, const struct mav_vplanes *src,
+                                     uint8_t *dst, const struct mav_layout *l )
+{
+    static const uint8_t black[4] = { 0, 0, 0, 0xff };
+    uint32_t w = vout->width, h = vout->height < 0 ? -vout->height : vout->height, sw = src->width, sh = src->height, x, y;
+    double kr = bt709 ? 0.2126 : 0.299, kb = bt709 ? 0.0722 : 0.114, kg = 1.0 - kr - kb;
+    int yr, yg, yb, ur, ug, ub, vr, vg, vb;
+    struct mav_vplanes nv12 = { 0 };
+    uint32_t stride = (sw + 1) & ~1u;
+    uint8_t *tmp;
+
+    if (vout->fmt == MAV_PIX_BGRA || vout->fmt == MAV_PIX_BGRx || vout->fmt == MAV_PIX_RGBA || vout->fmt == MAV_PIX_BGR
+        || vout->fmt == MAV_PIX_RGB15 || vout->fmt == MAV_PIX_RGB16)
+    {
+        for (y = 0; y < h; y++)
+        {
+            uint8_t *o = dst + (size_t)l->stride[0] * (vout->height < 0 ? h - 1 - y : y);
+
+            for (x = 0; x < w; x++)
+            {
+                const uint8_t *px = x < sw && y < sh ? src->bgrx + (size_t)y * src->bgrx_stride + 4 * x : black;
+                uint16_t v;
+
+                switch (vout->fmt)
+                {
+                case MAV_PIX_BGR:
+                    memcpy( o + 3 * x, px, 3 );
+                    break;
+                case MAV_PIX_RGB15:
+                case MAV_PIX_RGB16:
+                    v = vout->fmt == MAV_PIX_RGB16 ? (uint16_t)((px[2] >> 3) << 11 | (px[1] >> 2) << 5 | px[0] >> 3)
+                                                   : (uint16_t)((px[2] >> 3) << 10 | (px[1] >> 3) << 5 | px[0] >> 3);
+                    o[2 * x] = (uint8_t)v;
+                    o[2 * x + 1] = (uint8_t)(v >> 8);
+                    break;
+                case MAV_PIX_RGBA:
+                    o[4 * x] = px[2]; o[4 * x + 1] = px[1]; o[4 * x + 2] = px[0]; o[4 * x + 3] = 0xff;
+                    break;
+                default:
+                    memcpy( o + 4 * x, px, 4 );
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    if (!(tmp = malloc( (size_t)stride * (sh + (sh + 1) / 2) )))
+    {
+        memset( dst, 0, l->size );
+        return;
+    }
+    yr = (int)lround( kr * 219 / 255 * 65536 ); yg = (int)lround( kg * 219 / 255 * 65536 ); yb = (int)lround( kb * 219 / 255 * 65536 );
+    ur = (int)lround( -kr / (2 * (1 - kb)) * 224 / 255 * 65536 ); ug = (int)lround( -kg / (2 * (1 - kb)) * 224 / 255 * 65536 ); ub = -ur - ug;
+    vg = (int)lround( -kg / (2 * (1 - kr)) * 224 / 255 * 65536 ); vb = (int)lround( -kb / (2 * (1 - kr)) * 224 / 255 * 65536 ); vr = -vg - vb;
+    for (y = 0; y < sh; y++)
+    {
+        const uint8_t *px = src->bgrx + (size_t)y * src->bgrx_stride;
+        for (x = 0; x < sw; x++, px += 4)
+            tmp[(size_t)y * stride + x] = mav_clip8( ((yr * px[2] + yg * px[1] + yb * px[0] + 32768) >> 16) + 16 );
+    }
+    for (y = 0; y < sh; y += 2)
+    {
+        const uint8_t *r0 = src->bgrx + (size_t)y * src->bgrx_stride, *r1 = y + 1 < sh ? r0 + src->bgrx_stride : r0;
+        uint8_t *uv = tmp + (size_t)stride * (sh + y / 2);
+
+        for (x = 0; x < sw; x += 2)
+        {
+            uint32_t next = x + 1 < sw ? 4 : 0;
+            int b = r0[4 * x] + r0[4 * x + next] + r1[4 * x] + r1[4 * x + next];
+            int g = r0[4 * x + 1] + r0[4 * x + next + 1] + r1[4 * x + 1] + r1[4 * x + next + 1];
+            int r = r0[4 * x + 2] + r0[4 * x + next + 2] + r1[4 * x + 2] + r1[4 * x + next + 2];
+
+            uv[x] = mav_clip8( ((ur * r + ug * g + ub * b + (128 << 18) + (1 << 17)) >> 18) );
+            uv[x + 1] = mav_clip8( ((vr * r + vg * g + vb * b + (128 << 18) + (1 << 17)) >> 18) );
+        }
+    }
+    nv12.y = tmp;
+    nv12.uv = tmp + (size_t)stride * sh;
+    nv12.y_stride = nv12.uv_stride = stride;
+    nv12.width = sw;
+    nv12.height = sh;
+    mav_convert_picture( vout, bt709, &nv12, dst, l );
+    free( tmp );
+}
+
 /* Writes one decoded 4:2:0 bi-planar picture into `dst` in `vout`'s format
  * and layout, converting to RGB with the BT.709 matrix if `bt709`, else
  * BT.601.  A picture smaller than the output is padded with black; a larger
@@ -2506,6 +2768,11 @@ static void mav_convert_picture( const struct mav_video_output *vout, int bt709,
     int planar = vout->fmt == MAV_PIX_NV12 || vout->fmt == MAV_PIX_I420 || vout->fmt == MAV_PIX_YV12;
     int packed = vout->fmt == MAV_PIX_YUY2 || vout->fmt == MAV_PIX_UYVY || vout->fmt == MAV_PIX_YVYU;
 
+    if (src->bgrx)
+    {
+        mav_convert_rgb_picture( vout, bt709, src, dst, l );
+        return;
+    }
     if (cw < w || ch < h)
     {
         /* black: Y 16 / chroma 128, or RGB black (opaque where there is alpha) */
@@ -2664,7 +2931,7 @@ static void mav_heavy_end( struct mav_parser *p, struct mav_stream *s, int unloc
  * stop, or unmappable). */
 static int mav_video_emit( struct mav_parser *p, struct mav_stream *s, struct mav_vframe *f )
 {
-    struct mav_vplanes planes;
+    struct mav_vplanes planes = { 0 };
     struct mav_layout l;
     int64_t pts = mav_to_100ns( s, f->pts ), dur;
     size_t size;
@@ -2765,10 +3032,12 @@ static int mav_video_next( struct mav_parser *p, struct mav_stream *s )
         }
         {
             int unlocked = mav_heavy_begin( p, s );
+            if (p->is_avi && s->vb == &mav_soft_video_backend) ((struct mav_soft_dec *)s->vdec)->src = s->pkt;
             err = s->vb->decode( s->vdec, s->pkt->data, s->pkt->size,
                                  s->pkt->pts != AV_NOPTS_VALUE ? s->pkt->pts : INT64_MIN,
                                  s->pkt->duration > 0 ? s->pkt->duration : INT64_MIN,
                                  !!(s->pkt->flags & AV_PKT_FLAG_KEY), mav_vframe_emit_cb, s );
+            if (p->is_avi && s->vb == &mav_soft_video_backend) ((struct mav_soft_dec *)s->vdec)->src = NULL;
             mav_heavy_end( p, s, unlocked );
         }
         s->last_dts = s->pkt->dts != AV_NOPTS_VALUE ? s->pkt->dts : INT64_MIN;

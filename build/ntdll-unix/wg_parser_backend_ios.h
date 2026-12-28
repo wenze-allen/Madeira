@@ -39,6 +39,10 @@ struct mav_vplanes
     uint32_t y_stride, uv_stride;
     uint32_t width, height;     /* of the picture actually decoded */
     int full_range;             /* 0: video range (16-235), 1: full range */
+    /* the core's own decoder only (wg-avi): B G R x rows instead of the planes above, which
+     * are then NULL.  A backend leaves it alone: map()'s caller clears the structure. */
+    const uint8_t *bgrx;
+    uint32_t bgrx_stride;
 };
 
 /* `pts` / `duration` are the values passed to decode() for the packet the

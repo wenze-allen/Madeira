@@ -18,10 +18,16 @@
 #     video), msmpeg4v1-v3 (older ASF files), mpeg1video and mpeg2video
 #     (MPEG-1/2 system streams of older DirectShow titles) -- decoded in
 #     software.
+#   - libavcodec, wg-avi (MADEIRA_WG_AVI, wg_parser_av_ios.c): what the movies
+#     of older games keep in an AVI -- mpeg4 (DivX and Xvid), indeo3, indeo4,
+#     indeo5, cinepak, msrle and msvideo1 video, adpcm_ima_wav and adpcm_ms
+#     sound.  Decoded in software and from an AVI only.
 #   - libavformat: the wg_parser's demuxers -- mp3, wav and mov (MP4/MOV/M4A);
 #     soft-video adds asf (ASF/WMV/WMA), mpegps (.mpg) and mpegvideo (raw
 #     .m1v/.m2v) -- and the mpegaudio parser the mp3 demuxer selects, plus the
-#     mpegvideo and vc1 parsers the new demuxers ask for. No protocols: the
+#     mpegvideo and vc1 parsers the new demuxers ask for; wg-avi adds avi and
+#     the mpeg4video parser (an AVI has no presentation times, and B-frames
+#     need them). No protocols: the
 #     parser reads through its own AVIOContext (the PE read thread's pull
 #     protocol), never a URL. No muxers.
 #   - libswresample, libavutil.
@@ -122,10 +128,14 @@ CONFIG_ARGS=(
     --enable-decoder=mp1,mp2,mp3
     --enable-decoder=pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le
     --enable-decoder=wmv1,wmv2,wmv3,vc1,msmpeg4v1,msmpeg4v2,msmpeg4v3,mpeg1video,mpeg2video
+    --enable-decoder=mpeg4,indeo3,indeo4,indeo5,cinepak,msrle,msvideo1
+    --enable-decoder=adpcm_ima_wav,adpcm_ms
     --enable-demuxer=mp3,wav,mov
     --enable-demuxer=asf,mpegps,mpegvideo
+    --enable-demuxer=avi
     --enable-parser=mpegaudio
     --enable-parser=mpegvideo,vc1
+    --enable-parser=mpeg4video
     --disable-programs
     --disable-doc
     --disable-network
