@@ -39,7 +39,7 @@ A 64-bit process gets the transforms only (WMA, WMV, H.264 and AAC): its
 | `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2. The two files below add the video decoders and AAC; other transforms are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. (Wine's resampler, colour converter and video processor no longer come through here: since Wine 11.22 they are PE code in `resampledmo.dll`, `colorcnv.dll` and `msvproc.dll`.) |
 | `build/ntdll-unix/wg_transform_avc_ios.c` | `#include`d by the file above: the H.264 and AAC decoder transforms, on VideoToolbox and AudioToolbox. |
 | `build/ntdll-unix/wg_transform_wmv_ios.c` | Likewise: the WMV decoder transform behind the WMVideo Decoder DMO/MFT (WMV1, WMV2, WMV3, WMVA, WVC1), on libavcodec; see below. |
-| `build/ntdll-unix/wg_parser_av_ios.c` | The `wg_parser` core, `#include`d by the file above: the PE read thread's pull protocol as an AVIOContext, libavformat demux (mp3, wav, mov; asf, mpeg, mpegvideo), MPEG audio / PCM / WMA decode through libavcodec + libswresample, Windows Media, MS-MPEG4 and MPEG-1/2 video decoded in software by libavcodec (soft-video), a packet queue with back-pressure, B-frame reordering, keyframe seek with exact trim, and conversion (`mav_convert_picture`, which the WMV transform uses too) to the formats `quartz_parser.c`, `media_source.c` and `wm_reader.c` ask for: NV12, I420, YV12, YUY2, UYVY, YVYU, BGRx, BGRA, RGBA, 24-bit BGR (the WM reader's default, bottom-up), RGB565 and RGB555. |
+| `build/ntdll-unix/wg_parser_av_ios.c` | The `wg_parser` core, `#include`d by the file above: the PE read thread's pull protocol as an AVIOContext, libavformat demux (mp3, wav, mov; asf, mpeg, mpegvideo; avi), MPEG audio / PCM / WMA decode through libavcodec + libswresample, Windows Media, MS-MPEG4 and MPEG-1/2 video, and an AVI's older codecs (wg-avi, below), decoded in software by libavcodec (soft-video), a packet queue with back-pressure, B-frame reordering, keyframe seek with exact trim, and conversion (`mav_convert_picture`, which the WMV transform uses too) to the formats `quartz_parser.c`, `media_source.c` and `wm_reader.c` ask for: NV12, I420, YV12, YUY2, UYVY, YVYU, BGRx, BGRA, RGBA, 24-bit BGR (the WM reader's default, bottom-up), RGB565 and RGB555. |
 | `build/ntdll-unix/wg_parser_apple_ios.c` | H.264/HEVC on VideoToolbox (NV12 out) and AAC on an AudioToolbox AudioConverter (float PCM out). Its own translation unit with no Wine or FFmpeg header. |
 | `build/ntdll-unix/wg_parser_backend_ios.h` | The contract between the core and a decoder backend; plain C types only, so the host test can supply stub backends. |
 | `build/ffmpeg/build.sh` | FFmpeg 7.1.5, pinned by SHA-256, LGPL-only configuration. |
@@ -47,6 +47,34 @@ A 64-bit process gets the transforms only (WMA, WMV, H.264 and AAC): its
 FFmpeg is built with no H.264, HEVC or AAC decoder or parser: those streams go
 to the platform decoders. See `THIRD-PARTY-NOTICES.md` for the exact component
 list and its licence.
+
+**AVI files (wg-avi).** The movies of games from before WMV, visual novels
+above all, are AVI files. quartz's AVI splitter hands compressed samples to
+separate decoder filters, which this port does not have, so it is refused and
+quartz goes on to the decoding splitter, as with an MP3 or MP4. That one plays:
+
+| In the AVI | Decoder | Output |
+|---|---|---|
+| MPEG-4 (DivX 4/5, Xvid), DivX 3 and the Windows Media codecs | `mpeg4`, `msmpeg4v1`-`v3`, `wmv1`-`wmv3` | NV12 |
+| Indeo 3, 4 and 5 (`IV31`/`IV32`, `IV41`, `IV50`) | `indeo3`, `indeo4`, `indeo5` | NV12; 4:1:0 inside, so each chroma sample is doubled both ways |
+| Cinepak, MS RLE, MS Video 1 | `cinepak`, `msrle`, `msvideo1` | NV12; they decode to RGB or a palette, so a program that asks for RGB gets those very colours, bottom-up |
+| Sound: PCM, MPEG audio, WMA, IMA ADPCM, Microsoft ADPCM | libavcodec | S16 (PCM as it is) |
+
+- The new decoders (all but MS-MPEG4 and WMV) are used for an AVI only. MPEG-4
+  in an MP4 and ADPCM in a `.wav` are refused as before.
+- An AVI has decode times only. libavformat works out the presentation times
+  (for MPEG-4 with the `mpeg4video` parser), and a seek in a stream with
+  B-frames starts a little earlier and trims, because the index is in decode
+  order. Without an index the demuxer reads through the file to build one.
+- libavformat hands a palette out with the file's first packet only. A graph
+  seeks to 0 before it reads, so the decoder keeps the header's palette and gets
+  it again after every seek.
+- Not covered: the Video for Windows route (`msvfw32`, MCI's `AVIVideo`), which
+  uses Wine's own `iccvid`, `msrle32` and `msvidc32` and has no Indeo
+  (`ir50_32.dll` is not shipped); H.264 in an AVI (no `avcC`); uncompressed and
+  Motion JPEG video.
+
+`MADEIRA_WG_AVI=0` refuses AVI files again.
 
 **The WM reader's files (ASF).** The streams of an ASF are described to
 `wm_reader.c` by their own `wg_format` codec formats: WMV1/WMV2/WMV3/WMVA/WVC1
@@ -181,7 +209,8 @@ Environment variables (`env.NAME = value` in `madeira.cfg`):
 | `MADEIRA_WG_64BIT` | transforms only | `0`: 64-bit processes get the stub table again; `1`: their `wg_parser` too (see above). |
 | `MADEIRA_WG_PARSER` | on | `0`: `wg_parser_create` returns `STATUS_NOT_IMPLEMENTED` again, as before this series; quartz and the MF source then fail the way they did. The WMA decoder is unaffected. |
 | `MADEIRA_WG_VIDEO` | on | `0`: MP3/WAV only; an MP4/MOV or an ASF/MPEG file is refused at connect. |
-| `MADEIRA_WG_SOFT_VIDEO` | on | `0`: ASF (WMV/WMA) and MPEG-1/2 files are refused at connect. |
+| `MADEIRA_WG_SOFT_VIDEO` | on | `0`: ASF (WMV/WMA), MPEG-1/2 and AVI files are refused at connect. |
+| `MADEIRA_WG_AVI` | on | `0`: AVI files are refused at connect, as before (see above). |
 | `MADEIRA_WG_WMV_TRANSFORM` | on | `0`: every video `wg_transform` but H.264's is refused at create again, so the WMVideo Decoder DMO/MFT cannot be created, as before. Read once per process. WMA is unaffected. |
 | `MADEIRA_WG_COMPRESSED` | on | `0`: a compressed-output parser refuses an ASF, as before: the WM reader's compressed samples are not available (see above). |
 | `MADEIRA_WG_VIDEO_AHEAD` | off | `1`: each video stream decodes ahead on a thread of its own (see above). Without it video is decoded on the thread that asks for it, and a Media Foundation movie's audio waits behind each picture. |
@@ -231,6 +260,16 @@ was ever asked for.
   MS-MPEG4 refused compressed; `MADEIRA_WG_COMPRESSED=0`. Every case runs
   again under ThreadSanitizer with video decoded ahead. WMV9/VC-1 streams
   are not covered: FFmpeg cannot encode them.
+- `tests/host/check-wg-parser-avi.py` (Linux): synthesises AVI files (MPEG-4
+  with and without B-frames, DivX 3, Cinepak, MS RLE, MS Video 1 in 16 and
+  8 bits; MP2, PCM and both ADPCMs) and checks every picture and sample against
+  an independent libavcodec decode: read from the start, after a seek to 0, and
+  with that seek before the first read; seeks between keyframes with the index,
+  without it and in a file cut short; sound stored after all the video; dropped
+  pictures; an RGB picture in all twelve output formats; what must still be
+  refused; and damaged copies of each file. FFmpeg cannot encode Indeo: only
+  its picture layout and streams of random bytes are covered, unless
+  `MADEIRA_INDEO_AVI` names real files.
 - `tests/host/check-wmv-transform.py` (Linux or macOS, needs a configured
   Wine tree): source checks on the transform entries, the switch, and the
   facts of the Wine pin the transform relies on. Then it compiles the
