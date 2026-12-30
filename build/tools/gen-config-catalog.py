@@ -1329,7 +1329,7 @@ OVERLAY = {
                 "note": "On by default. When a movie's picture is read more slowly than its sound, the reader waits after 16 MB "
                         "instead of dropping pictures after 64 MB. 0: as before."},
     "env.MADEIRA_WG_AVI": {"title": "Media: AVI movies", "kind": "bool", "default": "1",
-                "note": "On by default. Older games' AVI movies (Indeo, Cinepak, DivX, Xvid) play through DirectShow. "
+                "note": "On by default. Older games' AVI movies (Indeo, Cinepak, DivX, Xvid) play. "
                         "0: they are refused, as before."},
     "env.MADEIRA_WG_COMPRESSED": {"title": "Media: compressed WMV/WMA samples (32-bit programs)",
                 "note": "0 refuses the WM reader's compressed samples of an ASF again; by default an application that "

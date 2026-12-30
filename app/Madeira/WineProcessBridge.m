@@ -2031,6 +2031,69 @@ static void madeira_link_wow_routes(NSString *prefix, NSString *bundle)
     }
 }
 
+/* avi-vfw: Video for Windows finds the driver of an AVI movie's codec in system.ini's [drivers32]. Every prefix has
+ * vidc.IV50=ir50_32.dll, and MCI and AVIFile ask each driver listed, so this port's ir50_32.dll (build/wine-i386/ir50_32)
+ * is found for all its codecs. A program that opens a driver by its codec's name needs that name there too. Adds the
+ * missing ones, and only those: a name the prefix has stays as it is, and a codec that a game installed is in the
+ * registry, which Wine reads first. Written to a file of its own and renamed, so a failure leaves system.ini alone. */
+static void madeira_add_vfw_codecs(const char *prefix)
+{
+    static const char * const codecs[] = {
+        "iv31", "iv32", "iv41",                                  /* Indeo 3 and 4 */
+        "divx", "dx50", "xvid", "mp4v",                          /* MPEG-4 */
+        "mpg4", "mp42", "mp43", "div3", "div4",                  /* Microsoft MPEG-4 1 to 3, DivX 3 */
+    };
+    enum { COUNT = sizeof(codecs) / sizeof(codecs[0]) };
+    char path[PATH_MAX], temp[PATH_MAX + 8], *text = NULL, *section = NULL, *p;
+    int have[COUNT] = { 0 }, added = 0, ok;
+    const char *eol = "\n";
+    FILE *f;
+    long size;
+
+    if (snprintf(path, sizeof path, "%s/drive_c/windows/system.ini", prefix) >= (int)sizeof path) return;
+    if (!(f = fopen(path, "rb"))) return;                        /* no prefix yet */
+    if (!fseek(f, 0, SEEK_END) && (size = ftell(f)) > 0 && size < (1 << 20) && !fseek(f, 0, SEEK_SET)
+        && (text = malloc(size + 1)))
+    {
+        if (fread(text, 1, size, f) != (size_t)size) size = 0;
+        text[size] = 0;
+    }
+    fclose(f);
+    if (!text) return;
+
+    /* `section`: the line after [drivers32] */
+    for (p = text; *p; p += strcspn(p, "\n"), p += *p == '\n')
+    {
+        const char *line = p + strspn(p, " \t");
+
+        if (section && *line == '[') break;                      /* the next one */
+        if (!section && !strncasecmp(line, "[drivers32]", 11))
+        {
+            size_t n = strcspn(p, "\n");
+
+            if (!p[n]) break;                                    /* the last line, unfinished */
+            if (n && p[n - 1] == '\r') eol = "\r\n";
+            section = p + n + 1;
+        }
+        else if (section && !strncasecmp(line, "vidc.", 5))
+            for (int i = 0; i < COUNT; i++)
+                if (!strncasecmp(line + 5, codecs[i], 4) && line[9 + strspn(line + 9, " \t")] == '=') have[i] = 1;
+    }
+    for (int i = 0; i < COUNT; i++) added += !have[i];
+    if (!section || !added) { free(text); return; }
+
+    snprintf(temp, sizeof temp, "%s.vfw", path);
+    if (!(f = fopen(temp, "wb"))) { free(text); return; }
+    ok = fwrite(text, 1, section - text, f) == (size_t)(section - text);
+    for (int i = 0; i < COUNT; i++)
+        if (!have[i]) ok &= fprintf(f, "vidc.%s=ir50_32.dll%s", codecs[i], eol) > 0;
+    ok &= fwrite(section, 1, strlen(section), f) == strlen(section);
+    ok &= !fclose(f);
+    if (!ok || rename(temp, path) != 0) { unlink(temp); added = 0; }
+    dprintf(STDERR_FILENO, "[WineProc] avi-vfw: %d video codec names added to system.ini%s\n", added, added ? "" : " (failed)");
+    free(text);
+}
+
 /* <system_dir>\wbem: syswow64\wbem from the i386 farm for 32-bit targets,
  * system32\wbem from the session's farm for 64-bit ones. The farms are flat,
  * but WMI's registered InprocServer32 paths are C:\windows\system32\wbem\<name>
@@ -4420,6 +4483,7 @@ static void *wine_process_thread(void *arg) {
                 madeira_overlay_dxnatives(fm, prefix, YES);   /* (dx-natives) only with env.MADEIRA_DX_NATIVES = 1 */
                 madeira_overlay_d3dcompiler47(fm, prefix, YES);   /* (d3dcompiler-47) only with env.MADEIRA_D3DCOMPILER_47 = 1 */
                 madeira_link_wow_routes(prefix, bundlePath);   /* BCD: env.MADEIRA_D3D8 = d3d9, env.MADEIRA_DDRAW = cnc */
+                madeira_add_vfw_codecs(prefix.fileSystemRepresentation);   /* avi-vfw: ir50_32.dll's codecs by name */
             }
             madeira_seed_winsxs_arm64_comctl(fm, prefix, bundlePath, use_arm64ec);   /* hoi4-comctl-v6-x64 */
             madeira_overlay_openal(fm, prefix, bundlePath, has_i386_set, use_arm64ec);   /* OpenAL Soft, only where the prefix has none */

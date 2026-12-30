@@ -68,7 +68,7 @@ SKIP_REASON=(
   "wow32.dll|winevdm.exe|vga.dll|hal.dll|w32skrnl.dll=16-bit layer; no 16-bit modules in a WoW64 tree"
   "winemenubuilder.exe=writes host desktop menu entries; there is no host desktop"
   "wineconsole.exe=host console; conhost is the WoW64-side console"
-  "ir50_32.dll=needs GStreamer's codec; the winegstreamer unix side here is FFmpeg-based (docs/MEDIA.md)"
+  "ir50_32.dll=Madeira's own, which has more codecs than Wine's Indeo 5, is installed below (build-ir50.sh, docs/MEDIA.md)"
   "aero.msstyles=7.4 MiB of theme data nothing in the prefix selects"
   "winedbg.exe=4.5 MiB debugger only the (unshown) crash dialog spawns; dbghelp.dll ships"
   "d3d11.dll|dxgi.dll|d3d10core.dll|winemetal.dll=DXMT-owned (installed below); Wine's are wined3d frontends with no backend here"
@@ -190,6 +190,13 @@ fi
 if [ $# -eq 0 ] && [ "${MADEIRA_WOW_ROUTES:-1}" != 0 ]; then
     MINGW="$TC" SHIP_DIR="$DEST" "$R/build/wine-i386/build-d3d8to9.sh" || true
     MINGW="$TC" SHIP_DIR="$DEST" "$R/build/wine-i386/build-cnc-ddraw.sh" || true
+fi
+
+# ------------------------------------------------- Video for Windows decoder
+# ir50_32.dll in place of Wine's (skipped above): Indeo 3/4/5 and MPEG-4 for games that play their AVI movies through
+# MCI or Video for Windows. A failure leaves the farm without it, as it was before (the script warns and exits 1).
+if [ $# -eq 0 ]; then
+    MINGW="$TC" SHIP_DIR="$DEST" "$R/build/wine-i386/build-ir50.sh" || true
 fi
 
 # ----------------------------------------------------------- import closure

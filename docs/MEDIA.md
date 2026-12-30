@@ -69,12 +69,37 @@ quartz goes on to the decoding splitter, as with an MP3 or MP4. That one plays:
 - libavformat hands a palette out with the file's first packet only. A graph
   seeks to 0 before it reads, so the decoder keeps the header's palette and gets
   it again after every seek.
-- Not covered: the Video for Windows route (`msvfw32`, MCI's `AVIVideo`), which
-  uses Wine's own `iccvid`, `msrle32` and `msvidc32` and has no Indeo
-  (`ir50_32.dll` is not shipped); H.264 in an AVI (no `avcC`); uncompressed and
-  Motion JPEG video.
+- Not covered: H.264 in an AVI (no `avcC`); uncompressed and Motion JPEG video.
 
-`MADEIRA_WG_AVI=0` refuses AVI files again.
+`MADEIRA_WG_AVI=0` refuses AVI files again, on this route and the next.
+
+**AVI files through Video for Windows (avi-vfw).** Many older games do not use
+DirectShow for their movies: they send MCI commands (`mciavi32`, the
+`AVIVideo` device), read pictures through AVIFile, or call `ICDecompress`. All
+of these load a driver DLL per codec, named in `system.ini`'s `[drivers32]`.
+
+| In the AVI | Driver |
+|---|---|
+| Cinepak, MS RLE, MS Video 1, YUV | Wine's `iccvid`, `msrle32`, `msvidc32`, `iyuv_32` |
+| Indeo 3, 4, 5, MPEG-4 (DivX, Xvid), Microsoft MPEG-4 1-3 (DivX 3), WMV 7-9 | this port's `ir50_32.dll` (`build/wine-i386/ir50_32`) |
+| Sound: ADPCM, MP3 | Wine's ACM drivers |
+
+- It has the name of Wine's Indeo 5 driver, which needs GStreamer and is not
+  shipped: every prefix lists that name already, and `ICLocate` (what MCI and
+  AVIFile use) asks each driver listed whether it can decode the file.
+  `madeira_add_vfw_codecs` (WineProcessBridge.m) adds the other codecs' names to
+  a prefix's `system.ini` at session start, for programs that open a driver by
+  name. A codec that a game installs is in the registry and comes first.
+- The decoders are the WMV transform's (`wg_transform_wmv_ios.c`, below), reached
+  through the object that Wine's own driver uses: an `IV50` input whose user data
+  is the AVI's `BITMAPINFOHEADER`, whose `biCompression` names the codec. Which
+  codecs there are is decided there only.
+- Output: RGB32, RGB24, RGB555, RGB565, either way up, also into a part of a
+  larger DIB. No scaling and no 8-bit output.
+- A frame gives its picture at once. With B-frames each comes one frame late, as
+  with the VFW drivers of DivX and Xvid.
+- 32-bit programs only, as the driver is in the i386 farm. `MADEIRA_WG_AVI=0`:
+  the driver does not open, as if it were not there.
 
 **The WM reader's files (ASF).** The streams of an ASF are described to
 `wm_reader.c` by their own `wg_format` codec formats: WMV1/WMV2/WMV3/WMVA/WVC1
@@ -210,7 +235,7 @@ Environment variables (`env.NAME = value` in `madeira.cfg`):
 | `MADEIRA_WG_PARSER` | on | `0`: `wg_parser_create` returns `STATUS_NOT_IMPLEMENTED` again, as before this series; quartz and the MF source then fail the way they did. The WMA decoder is unaffected. |
 | `MADEIRA_WG_VIDEO` | on | `0`: MP3/WAV only; an MP4/MOV or an ASF/MPEG file is refused at connect. |
 | `MADEIRA_WG_SOFT_VIDEO` | on | `0`: ASF (WMV/WMA), MPEG-1/2 and AVI files are refused at connect. |
-| `MADEIRA_WG_AVI` | on | `0`: AVI files are refused at connect, as before (see above). |
+| `MADEIRA_WG_AVI` | on | `0`: AVI files are refused at connect, and `ir50_32.dll` does not open, as before (see above). |
 | `MADEIRA_WG_WMV_TRANSFORM` | on | `0`: every video `wg_transform` but H.264's is refused at create again, so the WMVideo Decoder DMO/MFT cannot be created, as before. Read once per process. WMA is unaffected. |
 | `MADEIRA_WG_COMPRESSED` | on | `0`: a compressed-output parser refuses an ASF, as before: the WM reader's compressed samples are not available (see above). |
 | `MADEIRA_WG_VIDEO_AHEAD` | off | `1`: each video stream decodes ahead on a thread of its own (see above). Without it video is decoded on the thread that asks for it, and a Media Foundation movie's audio waits behind each picture. |
@@ -270,6 +295,11 @@ was ever asked for.
   refused; and damaged copies of each file. FFmpeg cannot encode Indeo: only
   its picture layout and streams of random bytes are covered, unless
   `MADEIRA_INDEO_AVI` names real files.
+- `tests/host/check-vfw-codecs.py` (Linux or macOS, needs a configured Wine
+  tree): the names added to `system.ini`, on the shipped prefix's file and on
+  made-up ones; `ir50_32.dll` compiles; the transform with the driver's input:
+  Xvid and DivX 3 against an independent decode, which FOURCCs are taken,
+  damaged headers, random bytes as Indeo and MPEG-4, and both switches.
 - `tests/host/check-wmv-transform.py` (Linux or macOS, needs a configured
   Wine tree): source checks on the transform entries, the switch, and the
   facts of the Wine pin the transform relies on. Then it compiles the

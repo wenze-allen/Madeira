@@ -93,6 +93,16 @@
  * such a transform is dropped, counted and logged, and nothing comes out.
  * A sequence header that is present but refused refuses create.
  *
+ * VIDEO FOR WINDOWS (avi-vfw).  Wine's decoder object takes one more input,
+ * MFVideoFormat_IV50, for its Indeo 5 VFW driver (ir50_32.dll).  This port's
+ * own ir50_32.dll (build/wine-i386/ir50_32) uses it for every codec a game's
+ * AVI may have that Wine has no VFW driver for: the codec private data is
+ * then the AVI's whole BITMAPINFOHEADER, whose biCompression is the codec
+ * (vfw_input_codec).  Without private data the stream is Indeo 5, as for
+ * Wine's driver.  Such a create never leaves the decoder closed: a refusal
+ * is how the driver learns that it cannot decode the file.  MADEIRA_WG_AVI=0
+ * refuses them all.
+ *
  * MADEIRA_WG_WMV_TRANSFORM=0 restores the refusal of every video transform.
  * Log tag "[wmv]": one line per create, capped like "[wma]".
  */
@@ -159,7 +169,7 @@ struct wmv_transform
     pthread_mutex_t lock;
     struct wg_transform_attrs attrs;
 
-    const char *name;       /* the input FourCC, for the log */
+    const char *name;       /* the input FourCC, or (avi-vfw) libavcodec's name for it, for the log */
     void *dec;              /* the soft-video decoder; NULL: no sequence header (see above) */
     UINT32 width, height;   /* coded size, from the input type */
     INT64 frame_duration;   /* 100 ns, from the input type's frame rate; 0 without one */
@@ -251,6 +261,40 @@ static enum AVCodecID wmv_input_codec( const GUID *subtype, UINT *tag, const cha
     case MAKEFOURCC('W','M','V','A'): *name = "WMVA"; return AV_CODEC_ID_VC1;
     case MAKEFOURCC('W','V','C','1'): *name = "WVC1"; return AV_CODEC_ID_VC1;
     default:                          return AV_CODEC_ID_NONE;
+    }
+}
+
+/* avi-vfw: the codec of an IV50 input whose private data is a BITMAPINFOHEADER.  On return `data`
+ * is what follows that header, the codec's own private data.  Cinepak, MS RLE and MS Video 1 are
+ * not here: Wine has VFW drivers for them. */
+static enum AVCodecID vfw_input_codec( const BYTE **data, UINT32 *size, UINT *tag )
+{
+    const struct AVCodecTag *const tables[] = { avformat_get_riff_video_tags(), NULL };
+    BITMAPINFOHEADER header;
+    enum AVCodecID codec;
+
+    if (!*size) return AV_CODEC_ID_INDEO5;
+    if (*size < sizeof(header)) return AV_CODEC_ID_NONE;
+    memcpy( &header, *data, sizeof(header) );
+    if (header.biSize < sizeof(header)) return AV_CODEC_ID_NONE;
+    *tag = header.biCompression;
+    *size -= sizeof(header);
+    *data = *size ? *data + sizeof(header) : NULL;
+    switch ((codec = av_codec_get_id( tables, *tag )))
+    {
+    case AV_CODEC_ID_INDEO3:
+    case AV_CODEC_ID_INDEO4:
+    case AV_CODEC_ID_INDEO5:
+    case AV_CODEC_ID_MPEG4:
+    case AV_CODEC_ID_MSMPEG4V1:
+    case AV_CODEC_ID_MSMPEG4V2:
+    case AV_CODEC_ID_MSMPEG4V3:
+    case AV_CODEC_ID_WMV1:
+    case AV_CODEC_ID_WMV2:
+    case AV_CODEC_ID_WMV3:
+        return codec;
+    default:
+        return AV_CODEC_ID_NONE;
     }
 }
 
@@ -608,11 +652,32 @@ static NTSTATUS wmv_create( struct wg_transform_create_params *params )
     AVCodecParameters *par;
     enum AVCodecID codec;
     NTSTATUS status;
+    BOOL vfw = FALSE;
     UINT tag;
 
     params->transform = 0;
     if (!in) return STATUS_NOT_SUPPORTED;   /* a malformed block */
-    if (!(codec = wmv_input_codec( &in->guidFormat, &tag, &name )))
+    codec_data = video_user_data( in, params->input_type.format_size, &codec_data_size );
+    if (madeira_subtype_tag( &in->guidFormat, &tag ) && tag == MAKEFOURCC('I','V','5','0'))
+    {
+        vfw = TRUE;
+        if (!mav_avi_on())
+        {
+            WMV_LOG( "an AVI's video for a VFW driver refused: MADEIRA_WG_AVI=0 or MADEIRA_WG_SOFT_VIDEO=0\n" );
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (!(codec = vfw_input_codec( &codec_data, &codec_data_size, &tag )))
+        {
+            GUID guid = in->guidFormat;
+
+            /* not an error: the driver asks for every codec it does not know */
+            guid.Data1 = tag;
+            WMV_LOG( "VFW: no decoder here for %s (Wine's own drivers may have one)\n", wmv_subtype_name( &guid, sub ) );
+            return STATUS_NOT_SUPPORTED;
+        }
+        name = avcodec_get_name( codec );
+    }
+    else if (!(codec = wmv_input_codec( &in->guidFormat, &tag, &name )))
     {
         WMV_LOG( "input subtype %s is not a Windows Media video stream (WMV1/WMV2/WMV3/WMVA/WVC1); refusing\n",
                  wmv_subtype_name( &in->guidFormat, sub ) );
@@ -638,7 +703,6 @@ static NTSTATUS wmv_create( struct wg_transform_create_params *params )
         WMV_LOG( "%s: no decoder for it in this FFmpeg build; refusing\n", name );
         return STATUS_NOT_SUPPORTED;
     }
-    codec_data = video_user_data( in, params->input_type.format_size, &codec_data_size );
     if (codec_data_size > MADEIRA_WMV_MAX_CODEC_DATA)
     {
         WMV_LOG( "%s: %u bytes of codec private data; refusing\n", name, codec_data_size );
@@ -679,7 +743,7 @@ static NTSTATUS wmv_create( struct wg_transform_create_params *params )
     }
     transform->dec = mav_soft_new( par, (AVRational){ 1, 10000000 }, WMV_DECODER_MARKER, why, sizeof(why) );
     avcodec_parameters_free( &par );
-    if (!transform->dec && codec_data_size)
+    if (!transform->dec && (codec_data_size || vfw))
     {
         WMV_LOG( "%s %ux%u: the decoder refused the %u-byte sequence header (%s); refusing\n",
                  name, transform->width, transform->height, codec_data_size, why );
@@ -963,8 +1027,8 @@ static NTSTATUS wmv_flush( wg_transform_t handle )
 }
 
 /* Every video input that the H.264 transform did not take is this one's to
- * judge, unless switched off: wmv_create refuses, and logs, what is not
- * Windows Media video. */
+ * judge, unless switched off: wmv_create refuses, and logs, what is neither
+ * Windows Media video nor (avi-vfw) an AVI's. */
 static BOOL wmv_wants( const struct wg_transform_create_params *params )
 {
     if (!IsEqualGUID( &params->input_type.major, &madeira_MFMediaType_Video )) return FALSE;
